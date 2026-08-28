@@ -688,18 +688,68 @@ fn serviceName(service: Service) []const u8 {
     };
 }
 
+/// What the server actually said when it refused.
+///
+/// A Zig error is a bare tag, so an HTTP failure that only returns
+/// `error.HttpFailure` throws away both the status line and the body — and a
+/// forge puts the reason in exactly those two places. A caller that wants the
+/// reason hands one of these to `SmartHttp.failure` and reads it back after the
+/// error. Fixed storage, so recording a failure cannot itself fail.
+pub const Failure = struct {
+    status: u16 = 0,
+    len: usize = 0,
+    buffer: [256]u8 = undefined,
+
+    pub fn detail(self: *const Failure) []const u8 {
+        return self.buffer[0..self.len];
+    }
+
+    /// Keep the first line of the body, printable characters only. A forge's
+    /// error body is sometimes HTML and sometimes a hundred kilobytes of it, so
+    /// this is a diagnostic hint rather than a transcript.
+    pub fn record(self: *Failure, status: u16, body: []const u8) void {
+        self.status = status;
+        self.len = 0;
+        var seen_space = true;
+        for (body) |c| {
+            if (self.len == self.buffer.len) break;
+            if (c == '\n' or c == '\r') break;
+            const printable = if (c == '\t' or (c >= 0x20 and c < 0x7f)) c else ' ';
+            if (printable == ' ' or printable == '\t') {
+                if (seen_space) continue;
+                seen_space = true;
+                self.buffer[self.len] = ' ';
+                self.len += 1;
+                continue;
+            }
+            seen_space = false;
+            self.buffer[self.len] = printable;
+            self.len += 1;
+        }
+        while (self.len > 0 and self.buffer[self.len - 1] == ' ') self.len -= 1;
+    }
+};
+
 pub const SmartHttp = struct {
     allocator: std.mem.Allocator,
     http: Http,
     base_url: []const u8,
     auth_headers: []const Header = &.{},
     limits: Limits = .{},
+    /// Optional: filled in when a request fails, so the caller can say why.
+    failure: ?*Failure = null,
+
+    fn check(self: SmartHttp, response: HttpResponse) !void {
+        if (response.status == 200) return;
+        if (self.failure) |f| f.record(response.status, response.body);
+        return statusError(response.status);
+    }
 
     pub fn discover(self: SmartHttp, service: Service) !Advertisement {
         const url = try std.fmt.allocPrint(self.allocator, "{s}/info/refs?service={s}", .{ std.mem.trimEnd(u8, self.base_url, "/"), serviceName(service) });
         defer self.allocator.free(url);
         const response = try self.http.request(.{ .method = .get, .url = url, .headers = self.auth_headers, .body = &.{}, .max_response_bytes = self.limits.max_advertisement });
-        try requireSuccess(response.status);
+        try self.check(response);
         var expected: [64]u8 = undefined;
         const content_type = std.fmt.bufPrint(&expected, "application/x-{s}-advertisement", .{serviceName(service)}) catch unreachable;
         if (!std.mem.eql(u8, response.content_type, content_type)) return error.BadContentType;
@@ -717,7 +767,7 @@ pub const SmartHttp = struct {
         @memcpy(headers[0..self.auth_headers.len], self.auth_headers);
         headers[self.auth_headers.len] = .{ .name = "Content-Type", .value = value };
         const response = try self.http.request(.{ .method = .post, .url = url, .headers = headers, .body = body, .max_response_bytes = self.limits.max_pack + self.limits.max_advertisement });
-        try requireSuccess(response.status);
+        try self.check(response);
         var expected: [64]u8 = undefined;
         const response_type = std.fmt.bufPrint(&expected, "application/x-{s}-result", .{serviceName(service)}) catch unreachable;
         if (!std.mem.eql(u8, response.content_type, response_type)) return error.BadContentType;
@@ -725,10 +775,32 @@ pub const SmartHttp = struct {
     }
 };
 
+/// The error a status deserves. A 404 on a git endpoint is a wrong URL or a
+/// repository you cannot see, a 5xx is the server having a bad minute and is
+/// worth another attempt, and a 429 says so outright. Collapsing all three into
+/// one tag is what made a transient upload failure indistinguishable from a
+/// typo in the remote.
+pub fn statusError(status: u16) anyerror {
+    return switch (status) {
+        401 => error.AuthenticationRequired,
+        403 => error.PermissionDenied,
+        404, 410 => error.RepositoryNotFound,
+        408 => error.RequestTimeout,
+        429 => error.RateLimited,
+        500...599 => error.ServerError,
+        else => error.HttpFailure,
+    };
+}
+
+/// True when another attempt is worth making: the request never reached a
+/// decision, so repeating it is not repeating an effect.
+pub fn statusIsTransient(status: u16) bool {
+    return status == 408 or status == 429 or (status >= 500 and status <= 599);
+}
+
 fn requireSuccess(status: u16) !void {
-    if (status == 401) return error.AuthenticationRequired;
-    if (status == 403) return error.PermissionDenied;
-    if (status != 200) return error.HttpFailure;
+    if (status == 200) return;
+    return statusError(status);
 }
 
 test "object ids match canonical git sha1" {
@@ -737,11 +809,30 @@ test "object ids match canonical git sha1" {
     try std.testing.expectEqualStrings("ce013625030ba8dba906f756967f9e9ca394464a", object.oid().format(&hex));
 }
 
-test "smart HTTP status errors preserve authentication and permission failures" {
+test "smart HTTP status errors name what the server actually refused" {
     try std.testing.expectError(error.AuthenticationRequired, requireSuccess(401));
     try std.testing.expectError(error.PermissionDenied, requireSuccess(403));
-    try std.testing.expectError(error.HttpFailure, requireSuccess(404));
+    try std.testing.expectError(error.RepositoryNotFound, requireSuccess(404));
+    try std.testing.expectError(error.RateLimited, requireSuccess(429));
+    try std.testing.expectError(error.ServerError, requireSuccess(502));
+    try std.testing.expectError(error.HttpFailure, requireSuccess(302));
     try requireSuccess(200);
+
+    try std.testing.expect(statusIsTransient(502));
+    try std.testing.expect(statusIsTransient(429));
+    try std.testing.expect(!statusIsTransient(404));
+}
+
+test "a failure records the status and the first line of the body" {
+    var failure = Failure{};
+    failure.record(502, "Bad gateway: upstream timed out\nstack trace follows\n");
+    try std.testing.expectEqual(@as(u16, 502), failure.status);
+    try std.testing.expectEqualStrings("Bad gateway: upstream timed out", failure.detail());
+
+    // Control characters and runs of whitespace collapse, so a forge's HTML
+    // error page still reads as one line.
+    failure.record(500, "  <html>\t\t  oops \x00 here  ");
+    try std.testing.expectEqualStrings("<html> oops here", failure.detail());
 }
 
 test "pkt lines round trip and reject truncation" {
