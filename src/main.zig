@@ -151,6 +151,7 @@ fn publish(init: std.process.Init, writer: *std.Io.Writer, url: []const u8, path
         captured.encoded.bytes,
         captured.encoded.root,
         captured.projection,
+        "Apricot projection",
         .{ .name = "Apricot", .email = "apricot@localhost" },
         timestamp,
     );

@@ -69,12 +69,14 @@ pub fn publish(
     encoded_carrier: []const u8,
     carrier_root: carrier.ContentId,
     projection: []const ProjectionEntry,
+    projection_message: []const u8,
     signature: Signature,
     timestamp: i64,
 ) !Published {
     try carrier.verifyEncoded(carrier_root, encoded_carrier, .{});
     try validateBranch(branch);
     try validateProjection(projection);
+    try validateProjectionMessage(projection_message);
     try validateSignature(signature);
 
     var graph = Graph{ .allocator = allocator };
@@ -92,7 +94,7 @@ pub fn publish(
     const scoped_carrier = advertisement.findRef(native_ref);
     const legacy_carrier = advertisement.findRef("refs/apricot/native");
     const old_carrier = scoped_carrier orelse legacy_carrier orelse git.Oid.zero;
-    const commit_data = try commitPayload(allocator, tree, if (git.Oid.eql(old, git.Oid.zero)) null else old, carrier_root, signature, timestamp, "Apricot projection");
+    const commit_data = try commitPayload(allocator, tree, if (git.Oid.eql(old, git.Oid.zero)) null else old, carrier_root, signature, timestamp, std.mem.trimEnd(u8, projection_message, "\r\n"));
     const owned_commit_data = try graph.own(commit_data);
     const commit = try graph.append(.{ .kind = .commit, .data = owned_commit_data });
     const carrier_commit_data = try commitPayload(allocator, carrier_tree, if (git.Oid.eql(old_carrier, git.Oid.zero)) null else old_carrier, carrier_root, signature, timestamp, "Apricot native carrier");
@@ -411,6 +413,10 @@ fn validateSignature(signature: Signature) !void {
     if (std.mem.indexOfAny(u8, signature.email, "\x00\r\n<> ") != null) return error.InvalidSignature;
 }
 
+fn validateProjectionMessage(message: []const u8) !void {
+    if (std.mem.trimEnd(u8, message, "\r\n").len == 0 or std.mem.indexOfScalar(u8, message, 0) != null) return error.InvalidProjectionMessage;
+}
+
 fn commitPayload(allocator: std.mem.Allocator, tree: git.Oid, parent: ?git.Oid, root: carrier.ContentId, signature: Signature, timestamp: i64, subject: []const u8) ![]u8 {
     var tree_hex: [40]u8 = undefined;
     var parent_hex: [40]u8 = undefined;
@@ -503,7 +509,14 @@ test "commit payload uses the supplied signature for author and committer" {
     defer allocator.free(payload);
     try std.testing.expect(std.mem.indexOf(u8, payload, "author Native User <native@example.com> 123 +0000\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, payload, "committer Native User <native@example.com> 123 +0000\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, payload, "\n\nProjection\n\nCarrier-Root:") != null);
     try std.testing.expect(std.mem.indexOf(u8, payload, "Apricot <apricot@localhost>") == null);
+}
+
+test "projection messages reject empty values and null bytes" {
+    try std.testing.expectError(error.InvalidProjectionMessage, validateProjectionMessage(""));
+    try std.testing.expectError(error.InvalidProjectionMessage, validateProjectionMessage("\r\n"));
+    try std.testing.expectError(error.InvalidProjectionMessage, validateProjectionMessage("release\x00message"));
 }
 
 test "commit signatures reject injection and incomplete identities" {
