@@ -327,6 +327,23 @@ const PackedEntry = struct {
     kind: PackedKind,
     representation: []u8,
     resolved: ?OwnedObject = null,
+    oid: ?Oid = null,
+
+    fn id(self: *PackedEntry) ?Oid {
+        if (self.oid) |known| return known;
+        const object = self.resolved orelse return null;
+        self.oid = object.oid();
+        return self.oid;
+    }
+};
+
+pub const Bases = struct {
+    context: *anyopaque,
+    find_fn: *const fn (*anyopaque, Oid) ?Object,
+
+    pub fn find(self: Bases, oid: Oid) ?Object {
+        return self.find_fn(self.context, oid);
+    }
 };
 
 fn readDeltaSize(input: []const u8, offset: *usize, limit: usize) !usize {
@@ -398,12 +415,16 @@ fn findByOffset(entries: []PackedEntry, offset: usize) ?*PackedEntry {
 
 fn findByOid(entries: []PackedEntry, oid: Oid) ?*PackedEntry {
     for (entries) |*entry| {
-        if (entry.resolved) |object| if (object.oid().eql(oid)) return entry;
+        if (entry.id()) |known| if (known.eql(oid)) return entry;
     }
     return null;
 }
 
 pub fn decodePack(allocator: std.mem.Allocator, input: []const u8, limits: Limits) !DecodedPack {
+    return decodePackWith(allocator, input, limits, null);
+}
+
+pub fn decodePackWith(allocator: std.mem.Allocator, input: []const u8, limits: Limits, bases: ?Bases) !DecodedPack {
     if (input.len > limits.max_pack) return error.LimitExceeded;
     if (input.len < 32 or !std.mem.eql(u8, input[0..4], "PACK")) return error.BadPack;
     var digest: [20]u8 = undefined;
@@ -496,12 +517,22 @@ pub fn decodePack(allocator: std.mem.Allocator, input: []const u8, limits: Limit
         var progress = false;
         for (entries) |*entry| {
             if (entry.resolved != null) continue;
-            const base_entry = switch (entry.kind) {
-                .ofs_delta => |base_offset| findByOffset(entries, base_offset),
-                .ref_delta => |base_oid| findByOid(entries, base_oid),
+            const base: Object = switch (entry.kind) {
+                .ofs_delta => |base_offset| blk: {
+                    const base_entry = findByOffset(entries, base_offset) orelse continue;
+                    const resolved = base_entry.resolved orelse continue;
+                    break :blk .{ .kind = resolved.kind, .data = resolved.data };
+                },
+                .ref_delta => |base_oid| blk: {
+                    if (findByOid(entries, base_oid)) |base_entry| {
+                        const resolved = base_entry.resolved orelse continue;
+                        break :blk .{ .kind = resolved.kind, .data = resolved.data };
+                    }
+                    const external = bases orelse continue;
+                    break :blk external.find(base_oid) orelse continue;
+                },
                 .object => unreachable,
-            } orelse continue;
-            const base = base_entry.resolved orelse continue;
+            };
             const data = try applyDelta(allocator, base.data, entry.representation, limits);
             entry.resolved = .{ .kind = base.kind, .data = data };
             resolved_count += 1;
@@ -563,13 +594,14 @@ pub fn buildUploadPackRequest(allocator: std.mem.Allocator, advertisement: Adver
     if (wants.len == 0) return error.InvalidArgument;
     if (advertisement.hasCapability("object-format=sha256")) return error.UnsupportedHash;
     const side_band = advertisement.hasCapability("side-band-64k");
+    const no_progress = advertisement.hasCapability("no-progress");
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
     for (wants, 0..) |want, index| {
         var hex: [40]u8 = undefined;
         var line: [128]u8 = undefined;
-        const payload = if (index == 0 and side_band)
-            std.fmt.bufPrint(&line, "want {s} side-band-64k\n", .{want.format(&hex)}) catch unreachable
+        const payload = if (index == 0)
+            std.fmt.bufPrint(&line, "want {s}{s}{s}\n", .{ want.format(&hex), if (side_band) " side-band-64k" else "", if (no_progress) " no-progress" else "" }) catch unreachable
         else
             std.fmt.bufPrint(&line, "want {s}\n", .{want.format(&hex)}) catch unreachable;
         try appendPkt(&output, allocator, payload, limits);
@@ -585,12 +617,17 @@ pub fn buildUploadPackRequest(allocator: std.mem.Allocator, advertisement: Adver
     return output.toOwnedSlice(allocator);
 }
 
-pub fn extractUploadPack(allocator: std.mem.Allocator, input: []const u8, side_band: bool, limits: Limits) ![]u8 {
+pub const UploadPackResponse = struct {
+    acknowledged: ?Oid,
+    pack: []u8,
+};
+
+pub fn parseUploadPack(allocator: std.mem.Allocator, input: []const u8, side_band: bool, limits: Limits) !UploadPackResponse {
     if (input.len > limits.max_pack + limits.max_advertisement) return error.LimitExceeded;
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
     var iterator = PktIterator{ .input = input, .limits = limits };
-    var negotiation_done = false;
+    var acknowledged: ?Oid = null;
     while (iterator.offset < input.len) {
         if (std.mem.startsWith(u8, input[iterator.offset..], "PACK")) {
             try output.appendSlice(allocator, input[iterator.offset..]);
@@ -600,10 +637,14 @@ pub fn extractUploadPack(allocator: std.mem.Allocator, input: []const u8, side_b
         switch (pkt.kind) {
             .flush, .delimiter, .response_end => continue,
             .data => {
-                if (!negotiation_done and (std.mem.startsWith(u8, pkt.data, "NAK") or std.mem.startsWith(u8, pkt.data, "ACK"))) {
-                    negotiation_done = true;
+                if (output.items.len == 0 and std.mem.startsWith(u8, pkt.data, "NAK")) continue;
+                if (output.items.len == 0 and std.mem.startsWith(u8, pkt.data, "ACK ")) {
+                    const line = std.mem.trimEnd(u8, pkt.data, "\n");
+                    if (line.len < 44) return error.ProtocolError;
+                    acknowledged = try Oid.fromHex(line[4..44]);
                     continue;
                 }
+                if (std.mem.startsWith(u8, pkt.data, "ERR ")) return error.ProtocolError;
                 if (!side_band) return error.ProtocolError;
                 if (pkt.data.len == 0) return error.ProtocolError;
                 switch (pkt.data[0]) {
@@ -617,7 +658,12 @@ pub fn extractUploadPack(allocator: std.mem.Allocator, input: []const u8, side_b
         if (output.items.len > limits.max_pack) return error.LimitExceeded;
     }
     if (!std.mem.startsWith(u8, output.items, "PACK")) return error.BadPack;
-    return output.toOwnedSlice(allocator);
+    return .{ .acknowledged = acknowledged, .pack = try output.toOwnedSlice(allocator) };
+}
+
+pub fn extractUploadPack(allocator: std.mem.Allocator, input: []const u8, side_band: bool, limits: Limits) ![]u8 {
+    const response = try parseUploadPack(allocator, input, side_band, limits);
+    return response.pack;
 }
 
 pub fn validateReceivePackReport(allocator: std.mem.Allocator, input: []const u8, limits: Limits) !void {
@@ -1008,4 +1054,96 @@ test "receive report validates side band status" {
     try appendPkt(&outer, std.testing.allocator, payload.items, .{});
     try appendFlush(&outer, std.testing.allocator);
     try validateReceivePackReport(std.testing.allocator, outer.items, .{});
+}
+
+test "upload request offers haves after the wants and ends with done" {
+    const allocator = std.testing.allocator;
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(allocator);
+    try appendPkt(&data, allocator, "# service=git-upload-pack\n", .{});
+    try appendFlush(&data, allocator);
+    try appendPkt(&data, allocator, "ce013625030ba8dba906f756967f9e9ca394464a refs/heads/main\x00side-band-64k no-progress\n", .{});
+    try appendFlush(&data, allocator);
+    const advertisement = try parseAdvertisement(allocator, data.items, .{});
+    defer advertisement.deinit();
+    const want = try Oid.fromHex("ce013625030ba8dba906f756967f9e9ca394464a");
+    const have_a = try Oid.fromHex("1111111111111111111111111111111111111111");
+    const have_b = try Oid.fromHex("2222222222222222222222222222222222222222");
+    const request = try buildUploadPackRequest(allocator, advertisement, &.{want}, &.{ have_a, have_b }, .{});
+    defer allocator.free(request);
+    var iterator = PktIterator{ .input = request, .limits = .{} };
+    try std.testing.expectEqualStrings("want ce013625030ba8dba906f756967f9e9ca394464a side-band-64k no-progress\n", (try iterator.next()).?.data);
+    try std.testing.expectEqual(PktKind.flush, (try iterator.next()).?.kind);
+    try std.testing.expectEqualStrings("have 1111111111111111111111111111111111111111\n", (try iterator.next()).?.data);
+    try std.testing.expectEqualStrings("have 2222222222222222222222222222222222222222\n", (try iterator.next()).?.data);
+    try std.testing.expectEqualStrings("done\n", (try iterator.next()).?.data);
+    try std.testing.expect((try iterator.next()) == null);
+}
+
+test "upload response accepts acknowledgements before the pack" {
+    const allocator = std.testing.allocator;
+    const object = Object{ .kind = .blob, .data = "carrier" };
+    const pack = try encodePack(allocator, &.{object}, .{});
+    defer allocator.free(pack);
+    var response: std.ArrayList(u8) = .empty;
+    defer response.deinit(allocator);
+    try appendPkt(&response, allocator, "ACK 1111111111111111111111111111111111111111 continue\n", .{});
+    try appendPkt(&response, allocator, "ACK 2222222222222222222222222222222222222222\n", .{});
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(allocator);
+    try payload.append(allocator, 1);
+    try payload.appendSlice(allocator, pack);
+    try appendPkt(&response, allocator, payload.items, .{});
+    try appendPkt(&response, allocator, "\x02progress\n", .{});
+    try appendFlush(&response, allocator);
+    const parsed = try parseUploadPack(allocator, response.items, true, .{});
+    defer allocator.free(parsed.pack);
+    try std.testing.expectEqualSlices(u8, pack, parsed.pack);
+    try std.testing.expect(parsed.acknowledged.?.eql(try Oid.fromHex("2222222222222222222222222222222222222222")));
+
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(allocator);
+    try appendPkt(&plain, allocator, "NAK\n", .{});
+    try plain.appendSlice(allocator, pack);
+    const bare = try parseUploadPack(allocator, plain.items, false, .{});
+    defer allocator.free(bare.pack);
+    try std.testing.expect(bare.acknowledged == null);
+    try std.testing.expectEqualSlices(u8, pack, bare.pack);
+
+    var refused: std.ArrayList(u8) = .empty;
+    defer refused.deinit(allocator);
+    try appendPkt(&refused, allocator, "ERR upload-pack: not our ref\n", .{});
+    try std.testing.expectError(error.ProtocolError, parseUploadPack(allocator, refused.items, true, .{}));
+}
+
+const StaticBase = struct {
+    object: Object,
+
+    fn bases(self: *StaticBase) Bases {
+        return .{ .context = self, .find_fn = find };
+    }
+
+    fn find(context: *anyopaque, oid: Oid) ?Object {
+        const self: *StaticBase = @ptrCast(@alignCast(context));
+        return if (self.object.oid().eql(oid)) self.object else null;
+    }
+};
+
+test "thin pack resolves ref delta against a caller supplied base" {
+    var base = StaticBase{ .object = .{ .kind = .blob, .data = "hello world\n" } };
+    const delta = [_]u8{ 12, 10, 0x90, 6, 4, 'z', 'i', 'g', '\n' };
+    var pack: std.ArrayList(u8) = .empty;
+    defer pack.deinit(std.testing.allocator);
+    try pack.appendSlice(std.testing.allocator, "PACK");
+    try appendU32(&pack, std.testing.allocator, 2);
+    try appendU32(&pack, std.testing.allocator, 1);
+    try appendPackEntryHeader(&pack, std.testing.allocator, 7, delta.len);
+    try pack.appendSlice(std.testing.allocator, &base.object.oid().bytes);
+    try appendStoredZlib(&pack, std.testing.allocator, &delta);
+    try finishTestPack(std.testing.allocator, &pack);
+    try std.testing.expectError(error.UnresolvedDeltaBase, decodePack(std.testing.allocator, pack.items, .{}));
+    const decoded = try decodePackWith(std.testing.allocator, pack.items, .{}, base.bases());
+    defer decoded.deinit();
+    try std.testing.expectEqual(ObjectType.blob, decoded.objects[0].kind);
+    try std.testing.expectEqualStrings("hello zig\n", decoded.objects[0].data);
 }

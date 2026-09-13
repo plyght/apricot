@@ -15,6 +15,8 @@ Carrier integrity is verified before restoration. Branch carriers are stored und
 
 Carrier bytes are split into Git blobs at content-defined boundaries (FastCDC, 64 KiB minimum, 128 KiB average, 512 KiB maximum), so a push after a small change re-uploads only the chunks that changed. The chunk descriptor is format version 2. Version 1 descriptors (fixed 4 MiB offsets) are still read and restored, but readers built before version 2 cannot read carriers published by this version.
 
+Fetching negotiates with the forge: `git_forge.fetchWith` takes the last known carrier commit and the last carrier bytes the client holds, returns an unchanged result after one `info/refs` request when the advertised carrier commit matches, and otherwise offers the chunk blobs it already holds as `have` lines so the pack carries only new chunks.
+
 ## Integration
 
 VCS implementations provide an adapter that can:
