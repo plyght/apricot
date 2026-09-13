@@ -3,7 +3,7 @@ const carrier = @import("carrier.zig");
 const carrier_store = @import("carrier_store.zig");
 const git = @import("git_transport.zig");
 
-const carrier_chunk_size: u32 = 4 * 1024 * 1024;
+const carrier_chunking: carrier_store.Chunking = .{ .min_size = 64 * 1024, .avg_size = 128 * 1024, .max_size = 512 * 1024 };
 
 pub const ProjectionKind = enum {
     file,
@@ -192,7 +192,7 @@ pub fn branchCarrierRef(allocator: std.mem.Allocator, branch: []const u8) ![]u8 
 
 fn buildCarrierTree(graph: *Graph, encoded_carrier: []const u8, carrier_root: carrier.ContentId, git_limits: git.Limits) !git.Oid {
     const limits = carrierStoreLimits(git_limits);
-    var plan = try carrier_store.split(graph.allocator, encoded_carrier, carrier_chunk_size, limits);
+    var plan = try carrier_store.split(graph.allocator, encoded_carrier, carrier_chunking, limits);
     defer plan.deinit(graph.allocator);
     const descriptor = try plan.encodeDescriptor(graph.allocator, limits);
     const descriptor_bytes = try graph.own(descriptor.bytes);
@@ -537,7 +537,7 @@ test "native carrier references are branch scoped" {
 
 test "exact multichunk carrier stays outside the projection tree and reconstructs" {
     const allocator = std.testing.allocator;
-    const native = try allocator.alloc(u8, carrier_chunk_size * 2 + 137);
+    const native = try allocator.alloc(u8, carrier_chunking.max_size * 2 + 137);
     defer allocator.free(native);
     for (native, 0..) |*byte, index| byte.* = @truncate(index *% 193 +% 29);
     const objects = [_]carrier.NativeObject{carrier.NativeObject.create("root", "opaque", native)};
@@ -582,7 +582,7 @@ test "exact multichunk carrier stays outside the projection tree and reconstruct
 
 test "missing carrier chunk is rejected" {
     const allocator = std.testing.allocator;
-    const native = try allocator.alloc(u8, carrier_chunk_size + 1);
+    const native = try allocator.alloc(u8, carrier_chunking.max_size + 1);
     defer allocator.free(native);
     @memset(native, 0xa5);
     const objects = [_]carrier.NativeObject{carrier.NativeObject.create("root", "opaque", native)};

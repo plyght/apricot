@@ -13,6 +13,8 @@ Each publication contains two related views:
 
 Carrier integrity is verified before restoration. Branch carriers are stored under `refs/apricot/carriers/<branch>`, with read compatibility for the earlier `refs/apricot/native` location.
 
+Carrier bytes are split into Git blobs at content-defined boundaries (FastCDC, 64 KiB minimum, 128 KiB average, 512 KiB maximum), so a push after a small change re-uploads only the chunks that changed. The chunk descriptor is format version 2. Version 1 descriptors (fixed 4 MiB offsets) are still read and restored, but readers built before version 2 cannot read carriers published by this version.
+
 ## Integration
 
 VCS implementations provide an adapter that can:
