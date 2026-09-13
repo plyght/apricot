@@ -41,6 +41,7 @@ pub const Fetched = struct {
 
 pub const FetchOptions = struct {
     known_carrier_commit: ?git.Oid = null,
+    known_carrier_ancestors: []const git.Oid = &.{},
     known_carrier_bytes: ?[]const u8 = null,
     known_objects: []const git.Object = &.{},
 };
@@ -229,8 +230,34 @@ pub fn fetchWith(
     defer local.deinit();
     if (options.known_carrier_bytes) |bytes| try local.addCarrier(bytes, smart_http.limits);
     for (options.known_objects) |object| try local.add(object);
-    const haves = try local.ids(allocator);
+
+    var commit_haves: std.ArrayList(git.Oid) = .empty;
+    defer commit_haves.deinit(allocator);
+    if (options.known_carrier_commit) |known| try commit_haves.append(allocator, known);
+    for (options.known_carrier_ancestors) |ancestor| try commit_haves.append(allocator, ancestor);
+
+    const fetched = negotiate(allocator, smart_http, advertisement, carrier_commit, commit_haves.items, &local) catch |err| switch (err) {
+        error.MissingCarrierChunk, error.MissingCommit, error.MissingTree, error.MissingCarrierDescriptor, error.MissingCarrierDescriptorId, error.MissingCarrierRoot, error.MissingCarrierChunks, error.UnresolvedDeltaBase => blk: {
+            if (commit_haves.items.len == 0) return err;
+            break :blk try negotiate(allocator, smart_http, advertisement, carrier_commit, &.{}, &local);
+        },
+        else => return err,
+    };
+    return .{ .fetched = .{
+        .commit = commit,
+        .carrier_commit = carrier_commit,
+        .carrier_root = fetched.root,
+        .carrier_bytes = fetched.bytes,
+    } };
+}
+
+fn negotiate(allocator: std.mem.Allocator, smart_http: git.SmartHttp, advertisement: git.Advertisement, carrier_commit: git.Oid, commit_haves: []const git.Oid, local: *LocalObjects) !Reconstructed {
+    const blob_haves = try local.ids(allocator);
+    defer allocator.free(blob_haves);
+    const haves = try allocator.alloc(git.Oid, commit_haves.len + blob_haves.len);
     defer allocator.free(haves);
+    @memcpy(haves[0..commit_haves.len], commit_haves);
+    @memcpy(haves[commit_haves.len..], blob_haves);
 
     const request = try git.buildUploadPackRequest(allocator, advertisement, &.{carrier_commit}, haves, smart_http.limits);
     defer allocator.free(request);
@@ -243,14 +270,7 @@ pub fn fetchWith(
 
     const carrier_commit_object = findObject(decoded.objects, carrier_commit, .commit) orelse return error.MissingCommit;
     const carrier_tree = try commitTree(carrier_commit_object.data);
-    const reconstructed = try reconstructCarrier(allocator, decoded.objects, carrier_tree, smart_http.limits, &local);
-    errdefer allocator.free(reconstructed.bytes);
-    return .{ .fetched = .{
-        .commit = commit,
-        .carrier_commit = carrier_commit,
-        .carrier_root = reconstructed.root,
-        .carrier_bytes = reconstructed.bytes,
-    } };
+    return reconstructCarrier(allocator, decoded.objects, carrier_tree, smart_http.limits, local);
 }
 
 pub fn defaultBranch(allocator: std.mem.Allocator, smart_http: git.SmartHttp) ![]u8 {
@@ -732,9 +752,11 @@ const FakeForge = struct {
     commit: git.Oid,
     carrier_commit: git.Oid,
     responses: std.ArrayList([]u8) = .empty,
+    honours_blob_haves: bool = true,
     downloaded: usize = 0,
     haves_seen: usize = 0,
     objects_sent: usize = 0,
+    requests_served: usize = 0,
 
     fn deinit(self: *FakeForge) void {
         for (self.responses.items) |response| self.allocator.free(response);
@@ -747,6 +769,37 @@ const FakeForge = struct {
 
     fn smart(self: *FakeForge) git.SmartHttp {
         return .{ .allocator = self.allocator, .http = self.http(), .base_url = "http://forge.test/repo.git" };
+    }
+
+    fn findObject(self: *FakeForge, oid: git.Oid) ?git.Object {
+        for (self.objects) |object| if (object.oid().eql(oid)) return object;
+        return null;
+    }
+
+    fn markReachable(self: *FakeForge, oid: git.Oid, excluded: *std.AutoHashMap([20]u8, void)) !void {
+        if (excluded.contains(oid.bytes)) return;
+        const object = self.findObject(oid) orelse return;
+        try excluded.put(oid.bytes, {});
+        switch (object.kind) {
+            .commit => {
+                var lines = std.mem.splitScalar(u8, object.data, '\n');
+                while (lines.next()) |line| {
+                    if (line.len == 0) break;
+                    if (std.mem.startsWith(u8, line, "tree ") or std.mem.startsWith(u8, line, "parent ")) {
+                        const hex = line[line.len - 40 ..];
+                        try self.markReachable(try git.Oid.fromHex(hex), excluded);
+                    }
+                }
+            },
+            .tree => {
+                var offset: usize = 0;
+                while (offset < object.data.len) {
+                    const entry = try nextTreeEntry(object.data, &offset);
+                    try self.markReachable(entry.oid, excluded);
+                }
+            },
+            else => {},
+        }
     }
 
     fn request(context: *anyopaque, http_request: git.HttpRequest) anyerror!git.HttpResponse {
@@ -775,15 +828,21 @@ const FakeForge = struct {
             if (std.mem.startsWith(u8, pkt.data, "have ")) try haves.append(allocator, try git.Oid.fromHex(pkt.data[5..45]));
         }
         self.haves_seen += haves.items.len;
+        self.requests_served += 1;
+        var excluded = std.AutoHashMap([20]u8, void).init(allocator);
+        defer excluded.deinit();
+        for (haves.items) |have| {
+            const held = self.findObject(have) orelse continue;
+            if (held.kind == .commit) {
+                try self.markReachable(have, &excluded);
+            } else if (self.honours_blob_haves) {
+                try excluded.put(have.bytes, {});
+            }
+        }
         var selected: std.ArrayList(git.Object) = .empty;
         defer selected.deinit(allocator);
         for (self.objects) |object| {
-            const oid = object.oid();
-            var held = false;
-            for (haves.items) |have| if (have.eql(oid)) {
-                held = true;
-            };
-            if (!held) try selected.append(allocator, object);
+            if (!excluded.contains(object.oid().bytes)) try selected.append(allocator, object);
         }
         self.objects_sent = selected.items.len;
         const pack = try git.encodePack(allocator, selected.items, .{});
@@ -883,4 +942,50 @@ test "fetch negotiates with held chunks and short circuits an unchanged carrier"
     defer stale.deinit(allocator);
     try std.testing.expectEqualSlices(u8, second.bytes, stale.fetched.carrier_bytes);
     try std.testing.expect(stale.fetched.carrier_commit.eql(second_commit));
+}
+
+test "fetch relies on the previous carrier commit when the forge ignores blob haves" {
+    const allocator = std.testing.allocator;
+    const payload = try allocator.alloc(u8, 3 * 1024 * 1024);
+    defer allocator.free(payload);
+    var prng = std.Random.DefaultPrng.init(23);
+    prng.random().bytes(payload);
+    const first = try encodeFixtureCarrier(allocator, payload, null);
+    defer first.deinit(allocator);
+    const second = try encodeFixtureCarrier(allocator, payload, carrier.NativeObject.create("m-object", "opaque", "one small change\n"));
+    defer second.deinit(allocator);
+
+    var graph = Graph{ .allocator = allocator };
+    defer graph.deinit();
+    const first_commit = try appendCarrierCommit(&graph, first, null);
+    const second_commit = try appendCarrierCommit(&graph, second, first_commit);
+    const projection_commit = try graph.append(.{ .kind = .blob, .data = "projection stand-in" });
+    const all_objects = graph.objects.items.len;
+
+    var forge = FakeForge{ .allocator = allocator, .objects = graph.objects.items, .commit = projection_commit, .carrier_commit = second_commit, .honours_blob_haves = false };
+    defer forge.deinit();
+
+    const blobs_only = try fetchWith(allocator, forge.smart(), "main", .{ .known_carrier_bytes = first.bytes });
+    defer blobs_only.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, second.bytes, blobs_only.fetched.carrier_bytes);
+    try std.testing.expectEqual(all_objects, forge.objects_sent);
+    const ignored_bytes = forge.downloaded;
+
+    forge.downloaded = 0;
+    forge.requests_served = 0;
+    const warm = try fetchWith(allocator, forge.smart(), "main", .{ .known_carrier_commit = first_commit, .known_carrier_bytes = first.bytes });
+    defer warm.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, second.bytes, warm.fetched.carrier_bytes);
+    try std.testing.expect(warm.fetched.carrier_root.eql(second.root));
+    try std.testing.expectEqual(@as(usize, 1), forge.requests_served);
+    try std.testing.expect(forge.objects_sent * 2 < all_objects);
+    try std.testing.expect(forge.downloaded * 5 < ignored_bytes);
+
+    forge.downloaded = 0;
+    forge.requests_served = 0;
+    const without_bytes = try fetchWith(allocator, forge.smart(), "main", .{ .known_carrier_commit = first_commit });
+    defer without_bytes.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, second.bytes, without_bytes.fetched.carrier_bytes);
+    try std.testing.expectEqual(@as(usize, 2), forge.requests_served);
+    try std.testing.expectEqual(all_objects, forge.objects_sent);
 }
