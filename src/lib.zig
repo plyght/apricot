@@ -10,6 +10,7 @@ pub const collaboration = @import("collaboration.zig");
 pub const conformance = @import("conformance.zig");
 pub const edge = @import("edge.zig");
 pub const forge_drivers = @import("forge_drivers.zig");
+pub const git_facade = @import("git_facade.zig");
 pub const filesystem_adapter = @import("filesystem_adapter.zig");
 pub const git_forge = @import("git_forge.zig");
 pub const git_http = @import("git_http.zig");
