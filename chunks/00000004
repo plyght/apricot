@@ -1,0 +1,2626 @@
+vertisement_bytes: std.ArrayList(u8) = .empty;
+    defer advertisement_bytes.deinit(std.testing.allocator);
+    try appendPkt(&advertisement_bytes, std.testing.allocator, "ce013625030ba8dba906f756967f9e9ca394464a refs/heads/main\x00report-status side-band-64k atomic\n", .{});
+    try appendFlush(&advertisement_bytes, std.testing.allocator);
+    const advertisement = try parseAdvertisement(std.testing.allocator, advertisement_bytes.items, .{});
+    defer advertisement.deinit();
+    const old = try Oid.fromHex("ce013625030ba8dba906f756967f9e9ca394464a");
+    const object = Object{ .kind = .blob, .data = "new carrier" };
+    const request = try buildReceivePackRequest(std.testing.allocator, advertisement, &.{.{ .old = old, .new = object.oid(), .name = "refs/heads/main" }}, &.{object}, true, .{});
+    defer std.testing.allocator.free(request);
+    var iterator = PktIterator{ .input = request, .limits = .{} };
+    _ = (try iterator.next()).?;
+    try std.testing.expectEqual(PktKind.flush, (try iterator.next()).?.kind);
+    const decoded = try decodePack(std.testing.allocator, request[iterator.offset..], .{});
+    defer decoded.deinit();
+    try std.testing.expectEqualStrings("new carrier", decoded.objects[0].data);
+}
+
+test "upload side band extracts a valid pack" {
+    const object = Object{ .kind = .blob, .data = "carrier" };
+    const pack = try encodePack(std.testing.allocator, &.{object}, .{});
+    defer std.testing.allocator.free(pack);
+    var response: std.ArrayList(u8) = .empty;
+    defer response.deinit(std.testing.allocator);
+    try appendPkt(&response, std.testing.allocator, "NAK\n", .{});
+    var offset: usize = 0;
+    while (offset < pack.len) {
+        const count = @min(pack.len - offset, 16);
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(std.testing.allocator);
+        try payload.append(std.testing.allocator, 1);
+        try payload.appendSlice(std.testing.allocator, pack[offset..][0..count]);
+        try appendPkt(&response, std.testing.allocator, payload.items, .{});
+        offset += count;
+    }
+    try appendFlush(&response, std.testing.allocator);
+    const extracted = try extractUploadPack(std.testing.allocator, response.items, true, .{});
+    defer std.testing.allocator.free(extracted);
+    try std.testing.expectEqualSlices(u8, pack, extracted);
+}
+
+test "receive report validates side band status" {
+    var inner: std.ArrayList(u8) = .empty;
+    defer inner.deinit(std.testing.allocator);
+    try appendPkt(&inner, std.testing.allocator, "unpack ok\n", .{});
+    try appendPkt(&inner, std.testing.allocator, "ok refs/apricot/carrier\n", .{});
+    try appendFlush(&inner, std.testing.allocator);
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(std.testing.allocator);
+    try payload.append(std.testing.allocator, 1);
+    try payload.appendSlice(std.testing.allocator, inner.items);
+    var outer: std.ArrayList(u8) = .empty;
+    defer outer.deinit(std.testing.allocator);
+    try appendPkt(&outer, std.testing.allocator, payload.items, .{});
+    try appendFlush(&outer, std.testing.allocator);
+    try validateReceivePackReport(std.testing.allocator, outer.items, .{});
+}
+
+test "upload request offers haves after the wants and ends with done" {
+    const allocator = std.testing.allocator;
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(allocator);
+    try appendPkt(&data, allocator, "# service=git-upload-pack\n", .{});
+    try appendFlush(&data, allocator);
+    try appendPkt(&data, allocator, "ce013625030ba8dba906f756967f9e9ca394464a refs/heads/main\x00side-band-64k no-progress\n", .{});
+    try appendFlush(&data, allocator);
+    const advertisement = try parseAdvertisement(allocator, data.items, .{});
+    defer advertisement.deinit();
+    const want = try Oid.fromHex("ce013625030ba8dba906f756967f9e9ca394464a");
+    const have_a = try Oid.fromHex("1111111111111111111111111111111111111111");
+    const have_b = try Oid.fromHex("2222222222222222222222222222222222222222");
+    const request = try buildUploadPackRequest(allocator, advertisement, &.{want}, &.{ have_a, have_b }, .{});
+    defer allocator.free(request);
+    var iterator = PktIterator{ .input = request, .limits = .{} };
+    try std.testing.expectEqualStrings("want ce013625030ba8dba906f756967f9e9ca394464a side-band-64k no-progress\n", (try iterator.next()).?.data);
+    try std.testing.expectEqual(PktKind.flush, (try iterator.next()).?.kind);
+    try std.testing.expectEqualStrings("have 1111111111111111111111111111111111111111\n", (try iterator.next()).?.data);
+    try std.testing.expectEqualStrings("have 2222222222222222222222222222222222222222\n", (try iterator.next()).?.data);
+    try std.testing.expectEqualStrings("done\n", (try iterator.next()).?.data);
+    try std.testing.expect((try iterator.next()) == null);
+}
+
+test "upload response accepts acknowledgements before the pack" {
+    const allocator = std.testing.allocator;
+    const object = Object{ .kind = .blob, .data = "carrier" };
+    const pack = try encodePack(allocator, &.{object}, .{});
+    defer allocator.free(pack);
+    var response: std.ArrayList(u8) = .empty;
+    defer response.deinit(allocator);
+    try appendPkt(&response, allocator, "ACK 1111111111111111111111111111111111111111 continue\n", .{});
+    try appendPkt(&response, allocator, "ACK 2222222222222222222222222222222222222222\n", .{});
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(allocator);
+    try payload.append(allocator, 1);
+    try payload.appendSlice(allocator, pack);
+    try appendPkt(&response, allocator, payload.items, .{});
+    try appendPkt(&response, allocator, "\x02progress\n", .{});
+    try appendFlush(&response, allocator);
+    const parsed = try parseUploadPack(allocator, response.items, true, .{});
+    defer allocator.free(parsed.pack);
+    try std.testing.expectEqualSlices(u8, pack, parsed.pack);
+    try std.testing.expect(parsed.acknowledged.?.eql(try Oid.fromHex("2222222222222222222222222222222222222222")));
+
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(allocator);
+    try appendPkt(&plain, allocator, "NAK\n", .{});
+    try plain.appendSlice(allocator, pack);
+    const bare = try parseUploadPack(allocator, plain.items, false, .{});
+    defer allocator.free(bare.pack);
+    try std.testing.expect(bare.acknowledged == null);
+    try std.testing.expectEqualSlices(u8, pack, bare.pack);
+
+    var refused: std.ArrayList(u8) = .empty;
+    defer refused.deinit(allocator);
+    try appendPkt(&refused, allocator, "ERR upload-pack: not our ref\n", .{});
+    try std.testing.expectError(error.ProtocolError, parseUploadPack(allocator, refused.items, true, .{}));
+}
+
+const StaticBase = struct {
+    object: Object,
+
+    fn bases(self: *StaticBase) Bases {
+        return .{ .context = self, .find_fn = find };
+    }
+
+    fn find(context: *anyopaque, oid: Oid) ?Object {
+        const self: *StaticBase = @ptrCast(@alignCast(context));
+        return if (self.object.oid().eql(oid)) self.object else null;
+    }
+};
+
+test "thin pack resolves ref delta against a caller supplied base" {
+    var base = StaticBase{ .object = .{ .kind = .blob, .data = "hello world\n" } };
+    const delta = [_]u8{ 12, 10, 0x90, 6, 4, 'z', 'i', 'g', '\n' };
+    var pack: std.ArrayList(u8) = .empty;
+    defer pack.deinit(std.testing.allocator);
+    try pack.appendSlice(std.testing.allocator, "PACK");
+    try appendU32(&pack, std.testing.allocator, 2);
+    try appendU32(&pack, std.testing.allocator, 1);
+    try appendPackEntryHeader(&pack, std.testing.allocator, 7, delta.len);
+    try pack.appendSlice(std.testing.allocator, &base.object.oid().bytes);
+    try appendStoredZlib(&pack, std.testing.allocator, &delta);
+    try finishTestPack(std.testing.allocator, &pack);
+    try std.testing.expectError(error.UnresolvedDeltaBase, decodePack(std.testing.allocator, pack.items, .{}));
+    const decoded = try decodePackWith(std.testing.allocator, pack.items, .{}, base.bases());
+    defer decoded.deinit();
+    try std.testing.expectEqual(ObjectType.blob, decoded.objects[0].kind);
+    try std.testing.expectEqualStrings("hello zig\n", decoded.objects[0].data);
+}
+   ¤  <      src/host.zigconst std = @import("std");
+
+pub const abi_version: u32 = 1;
+
+pub const HttpMethod = enum(u8) {
+    get,
+    post,
+};
+
+pub const Header = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+pub const HttpRequest = struct {
+    method: HttpMethod,
+    url: []const u8,
+    headers: []const Header,
+    body: []const u8,
+    max_response_bytes: usize,
+};
+
+pub const HttpResponse = struct {
+    status: u16,
+    content_type: []const u8,
+    body: []const u8,
+};
+
+pub const Credential = struct {
+    header_name: []const u8,
+    header_value: []const u8,
+};
+
+pub const ProgressPhase = enum(u8) {
+    discovering,
+    capturing,
+    projecting,
+    publishing,
+    fetching,
+    verifying,
+    restoring,
+    complete,
+};
+
+pub const Progress = struct {
+    phase: ProgressPhase,
+    completed: u64 = 0,
+    total: ?u64 = null,
+    message: []const u8 = &.{},
+};
+
+pub const LogLevel = enum(u8) {
+    debug,
+    info,
+    warning,
+    err,
+};
+
+pub const Callbacks = struct {
+    context: *anyopaque,
+    http: *const fn (*anyopaque, HttpRequest) anyerror!HttpResponse,
+    credential: ?*const fn (*anyopaque, []const u8) anyerror!?Credential = null,
+    progress: ?*const fn (*anyopaque, Progress) void = null,
+    cancelled: ?*const fn (*anyopaque) bool = null,
+    log: ?*const fn (*anyopaque, LogLevel, []const u8) void = null,
+};
+
+pub const OwnedHttpResponse = struct {
+    status: u16,
+    content_type: []u8,
+    body: []u8,
+
+    pub fn deinit(self: OwnedHttpResponse, allocator: std.mem.Allocator) void {
+        allocator.free(self.content_type);
+        allocator.free(self.body);
+    }
+};
+
+pub const OwnedCredential = struct {
+    header_name: []u8,
+    header_value: []u8,
+
+    pub fn deinit(self: OwnedCredential, allocator: std.mem.Allocator) void {
+        allocator.free(self.header_name);
+        allocator.free(self.header_value);
+    }
+};
+
+pub const Host = struct {
+    allocator: std.mem.Allocator,
+    callbacks: Callbacks,
+
+    pub fn request(self: Host, request_value: HttpRequest) !OwnedHttpResponse {
+        try self.checkCancelled();
+        const borrowed = try self.callbacks.http(self.callbacks.context, request_value);
+        if (borrowed.body.len > request_value.max_response_bytes) return error.ResponseLimitExceeded;
+        const content_type = try self.allocator.dupe(u8, borrowed.content_type);
+        errdefer self.allocator.free(content_type);
+        return .{
+            .status = borrowed.status,
+            .content_type = content_type,
+            .body = try self.allocator.dupe(u8, borrowed.body),
+        };
+    }
+
+    pub fn getCredential(self: Host, remote: []const u8) !?OwnedCredential {
+        try self.checkCancelled();
+        const callback = self.callbacks.credential orelse return null;
+        const borrowed = try callback(self.callbacks.context, remote) orelse return null;
+        if (borrowed.header_name.len == 0 or borrowed.header_value.len == 0) return error.InvalidCredential;
+        const name = try self.allocator.dupe(u8, borrowed.header_name);
+        errdefer self.allocator.free(name);
+        return .{
+            .header_name = name,
+            .header_value = try self.allocator.dupe(u8, borrowed.header_value),
+        };
+    }
+
+    pub fn report(self: Host, value: Progress) void {
+        if (self.callbacks.progress) |callback| callback(self.callbacks.context, value);
+    }
+
+    pub fn writeLog(self: Host, level: LogLevel, message: []const u8) void {
+        if (self.callbacks.log) |callback| callback(self.callbacks.context, level, message);
+    }
+
+    pub fn checkCancelled(self: Host) !void {
+        if (self.callbacks.cancelled) |callback| {
+            if (callback(self.callbacks.context)) return error.Cancelled;
+        }
+    }
+};
+
+test "host copies callback-owned response and credential data" {
+    const Fixture = struct {
+        response: [4]u8 = .{ 'd', 'a', 't', 'a' },
+        requests: usize = 0,
+
+        fn http(context: *anyopaque, request_value: HttpRequest) !HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.requests += 1;
+            try std.testing.expectEqual(HttpMethod.get, request_value.method);
+            return .{ .status = 200, .content_type = "text/plain", .body = &self.response };
+        }
+
+        fn credential(_: *anyopaque, _: []const u8) !?Credential {
+            return .{ .header_name = "Authorization", .header_value = "Bearer secret" };
+        }
+    };
+    var fixture = Fixture{};
+    const contract = Host{
+        .allocator = std.testing.allocator,
+        .callbacks = .{ .context = &fixture, .http = Fixture.http, .credential = Fixture.credential },
+    };
+    const response = try contract.request(.{ .method = .get, .url = "https://example.invalid", .headers = &.{}, .body = &.{}, .max_response_bytes = 4 });
+    defer response.deinit(std.testing.allocator);
+    fixture.response[0] = 'x';
+    try std.testing.expectEqualStrings("data", response.body);
+    const credential_value = (try contract.getCredential("https://example.invalid")).?;
+    defer credential_value.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("Authorization", credential_value.header_name);
+    try std.testing.expectEqual(@as(usize, 1), fixture.requests);
+}
+
+test "host enforces response limits and cancellation" {
+    const Fixture = struct {
+        cancelled_value: bool = false,
+
+        fn http(_: *anyopaque, _: HttpRequest) !HttpResponse {
+            return .{ .status = 200, .content_type = "text/plain", .body = "too large" };
+        }
+
+        fn cancelled(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return self.cancelled_value;
+        }
+    };
+    var fixture = Fixture{};
+    const contract = Host{
+        .allocator = std.testing.allocator,
+        .callbacks = .{ .context = &fixture, .http = Fixture.http, .cancelled = Fixture.cancelled },
+    };
+    try std.testing.expectError(error.ResponseLimitExceeded, contract.request(.{ .method = .get, .url = "x", .headers = &.{}, .body = &.{}, .max_response_bytes = 2 }));
+    fixture.cancelled_value = true;
+    try std.testing.expectError(error.Cancelled, contract.checkCancelled());
+}
+   ¤  à      src/http_client.zigconst std = @import("std");
+
+pub const Credentials = struct {
+    username: []const u8,
+    password: []const u8,
+};
+
+pub const Request = struct {
+    method: std.http.Method,
+    url: []const u8,
+    payload: ?[]const u8 = null,
+    content_type: ?[]const u8 = null,
+    accept: ?[]const u8 = null,
+    credentials: ?Credentials = null,
+};
+
+pub const Response = struct {
+    status: std.http.Status,
+    content_type: []u8,
+    body: []u8,
+
+    pub fn deinit(self: Response, allocator: std.mem.Allocator) void {
+        allocator.free(self.content_type);
+        allocator.free(self.body);
+    }
+};
+
+pub fn execute(allocator: std.mem.Allocator, io: std.Io, request: Request) !Response {
+    var client = std.http.Client{ .allocator = allocator, .io = io };
+    defer client.deinit();
+
+    var authorization_buffer: [4096]u8 = undefined;
+    const authorization = if (request.credentials) |credentials|
+        try basicAuthorization(credentials, &authorization_buffer)
+    else
+        null;
+
+    const accept_headers: []const std.http.Header = if (request.accept) |accept|
+        &.{.{ .name = "Accept", .value = accept }}
+    else
+        &.{};
+
+    const uri = try std.Uri.parse(request.url);
+    var http_request = try client.request(request.method, uri, .{
+        .redirect_behavior = .init(5),
+        .headers = .{
+            .authorization = if (authorization) |value| .{ .override = value } else .default,
+            .content_type = if (request.content_type) |value| .{ .override = value } else .default,
+        },
+        .extra_headers = accept_headers,
+    });
+    defer http_request.deinit();
+    if (request.payload) |payload| {
+        http_request.transfer_encoding = .{ .content_length = payload.len };
+        var request_body = try http_request.sendBodyUnflushed(&.{});
+        try request_body.writer.writeAll(payload);
+        try request_body.end();
+        try http_request.connection.?.flush();
+    } else {
+        try http_request.sendBodiless();
+    }
+    var redirect_buffer: [8 * 1024]u8 = undefined;
+    var response = try http_request.receiveHead(&redirect_buffer);
+    const content_type = try allocator.dupe(u8, response.head.content_type orelse "");
+    errdefer allocator.free(content_type);
+    const status = response.head.status;
+    if (request.method == .HEAD or status.class() == .informational or status == .no_content or status == .not_modified) {
+        http_request.reader.state = .ready;
+        return .{ .status = status, .content_type = content_type, .body = try allocator.alloc(u8, 0) };
+    }
+    var transfer_buffer: [64]u8 = undefined;
+    var decompress_buffer: [std.compress.flate.max_window_len]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, &decompress_buffer);
+    const body = try reader.allocRemaining(allocator, .limited(512 * 1024 * 1024));
+    return .{ .status = status, .content_type = content_type, .body = body };
+}
+
+pub fn basicAuthorization(credentials: Credentials, buffer: []u8) ![]const u8 {
+    if (std.mem.indexOfAny(u8, credentials.username, "\r\n:") != null) return error.InvalidCredentials;
+    if (std.mem.indexOfAny(u8, credentials.password, "\r\n") != null) return error.InvalidCredentials;
+    const plain_length = std.math.add(usize, credentials.username.len, credentials.password.len + 1) catch return error.CredentialsTooLong;
+    if (plain_length > 2048) return error.CredentialsTooLong;
+    var plain: [2048]u8 = undefined;
+    @memcpy(plain[0..credentials.username.len], credentials.username);
+    plain[credentials.username.len] = ':';
+    @memcpy(plain[credentials.username.len + 1 .. plain_length], credentials.password);
+    const encoded_length = std.base64.standard.Encoder.calcSize(plain_length);
+    const total_length = std.math.add(usize, "Basic ".len, encoded_length) catch return error.CredentialsTooLong;
+    if (total_length > buffer.len) return error.CredentialsTooLong;
+    @memcpy(buffer[0.."Basic ".len], "Basic ");
+    _ = std.base64.standard.Encoder.encode(buffer["Basic ".len..total_length], plain[0..plain_length]);
+    return buffer[0..total_length];
+}
+
+test "basic authorization is encoded without retaining plaintext" {
+    var buffer: [128]u8 = undefined;
+    const value = try basicAuthorization(.{ .username = "apricot", .password = "native" }, &buffer);
+    try std.testing.expectEqualStrings("Basic YXByaWNvdDpuYXRpdmU=", value);
+}
+
+test "basic authorization rejects header injection" {
+    var buffer: [128]u8 = undefined;
+    try std.testing.expectError(error.InvalidCredentials, basicAuthorization(.{ .username = "bad\r\nheader", .password = "value" }, &buffer));
+    try std.testing.expectError(error.InvalidCredentials, basicAuthorization(.{ .username = "bad:name", .password = "value" }, &buffer));
+}
+   ¤  V
+      src/integration.zigconst std = @import("std");
+const carrier = @import("carrier.zig");
+const edge = @import("edge.zig");
+
+test "carrier survives provider-neutral edge round trip" {
+    const allocator = std.testing.allocator;
+    const limits = carrier.Limits{};
+    const objects = [_]carrier.NativeObject{
+        carrier.NativeObject.create("moment:root", "application/x-superdetermine-moment", "opaque native state\x00with exact bytes"),
+    };
+    const refs = [_]carrier.NativeRef{
+        .{ .name = "refs/main", .target_native_id = "moment:root" },
+    };
+    const mappings = [_]carrier.ProjectionMapping{
+        .{ .native_id = "moment:root", .projected_id = "sha256:forge-projection" },
+    };
+    const manifest = carrier.Manifest{
+        .vcs = "superdetermine",
+        .repository_id = "example/repository",
+        .chunk_size = 1024,
+        .objects = &objects,
+        .refs = &refs,
+        .projection_mappings = &mappings,
+    };
+    const encoded = try carrier.encode(allocator, manifest, limits);
+    defer encoded.deinit(allocator);
+
+    const supported_hashes = [_]edge.HashAlgorithm{.sha2_256};
+    var forge = edge.InMemoryForgeEdge.init(allocator, .{
+        .compare_and_swap_refs = true,
+        .atomic_ref_updates = true,
+        .ref_deletion = true,
+        .max_object_bytes = null,
+        .max_updates_per_transaction = null,
+        .hash_algorithms = &supported_hashes,
+    });
+    defer forge.deinit();
+    const provider_edge = forge.edge();
+
+    var digest: [64]u8 = @splat(0);
+    @memcpy(digest[0..32], &encoded.root.bytes);
+    const object_id = edge.ObjectId{
+        .algorithm = .sha2_256,
+        .digest = digest,
+        .digest_len = 32,
+    };
+    try provider_edge.putObject(.{ .id = object_id, .bytes = encoded.bytes });
+    const updates = [_]edge.RefUpdate{
+        .{
+            .ref = .{ .scope = .native, .name = "apricot/native/root" },
+            .expected = null,
+            .desired = object_id,
+        },
+    };
+    const result = try provider_edge.applyRefUpdates(&updates, .require_atomic);
+    try std.testing.expectEqual(edge.UpdateMode.atomic, result.mode);
+
+    const fetched = provider_edge.getObject(object_id) orelse return error.MissingObject;
+    try carrier.verifyEncoded(encoded.root, fetched, limits);
+    var decoded = try carrier.decode(allocator, fetched, limits);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqualStrings("superdetermine", decoded.manifest.vcs);
+    try std.testing.expectEqualStrings(objects[0].bytes, decoded.manifest.objects[0].bytes);
+    try std.testing.expect(edge.ObjectId.eql(object_id, provider_edge.readRef(updates[0].ref).?));
+}
+   ¤        src/lib.zigconst std = @import("std");
+
+pub const adapter = @import("adapter.zig");
+pub const adapter_conformance = @import("adapter_conformance.zig");
+pub const api = @import("api.zig");
+pub const carrier = @import("carrier.zig");
+pub const carrier_store = @import("carrier_store.zig");
+pub const c_api = @import("c_api.zig");
+pub const collaboration = @import("collaboration.zig");
+pub const conformance = @import("conformance.zig");
+pub const edge = @import("edge.zig");
+pub const forge_drivers = @import("forge_drivers.zig");
+pub const git_facade = @import("git_facade.zig");
+pub const filesystem_adapter = @import("filesystem_adapter.zig");
+pub const git_forge = @import("git_forge.zig");
+pub const git_http = @import("git_http.zig");
+pub const git_transport = @import("git_transport.zig");
+pub const http_client = @import("http_client.zig");
+pub const host = @import("host.zig");
+pub const pijul_adapter = @import("pijul_adapter.zig");
+pub const pijul_cli = @import("pijul_cli.zig");
+pub const pijul_workflow = @import("pijul_workflow.zig");
+pub const repository = @import("repository.zig");
+pub const sdt_adapter = @import("sdt_adapter.zig");
+pub const sdt_codec = @import("sdt_codec.zig");
+pub const version = "0.1.0-dev";
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = @import("integration.zig");
+}
+   ¤  %      src/main.zigconst std = @import("std");
+const apricot = @import("apricot");
+
+pub fn main(init: std.process.Init) !void {
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(init.gpa);
+    var iterator = init.minimal.args.iterate();
+    defer iterator.deinit();
+    while (iterator.next()) |argument| try args.append(init.gpa, argument);
+
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
+    const stdout = &stdout_writer.interface;
+    defer stdout.flush() catch {};
+
+    if (args.items.len <= 1 or std.mem.eql(u8, args.items[1], "help") or std.mem.eql(u8, args.items[1], "--help")) {
+        try printHelp(stdout);
+    } else if (std.mem.eql(u8, args.items[1], "version") or std.mem.eql(u8, args.items[1], "--version")) {
+        try stdout.print("apct {s}\n", .{apricot.version});
+    } else if (std.mem.eql(u8, args.items[1], "features")) {
+        try stdout.writeAll("carrier-v1\ncarrier-store-v1\nadapter-v1\nembedded-api-v1\ncollaboration-api-v1\nedge-transactions-v1\ngit-smart-http-v0\nsuperdetermine-filesystem-archive-v1\npijul-filesystem-archive-v1\n");
+    } else if (std.mem.eql(u8, args.items[1], "probe")) {
+        if (args.items.len != 3) return error.InvalidArguments;
+        try probe(init, stdout, args.items[2]);
+    } else if (std.mem.eql(u8, args.items[1], "publish")) {
+        if (args.items.len >= 5 and std.mem.eql(u8, args.items[2], "--vcs")) {
+            if (args.items.len > 6 or !std.mem.eql(u8, args.items[3], "pijul")) return error.InvalidArguments;
+            try apricot.pijul_cli.publish(init, stdout, args.items[4], if (args.items.len == 6) args.items[5] else ".", configuredSignature(init));
+        } else {
+            if (args.items.len < 3 or args.items.len > 4) return error.InvalidArguments;
+            try publish(init, stdout, args.items[2], if (args.items.len == 4) args.items[3] else ".");
+        }
+    } else if (std.mem.eql(u8, args.items[1], "fetch")) {
+        if (args.items.len == 6 and std.mem.eql(u8, args.items[2], "--vcs") and std.mem.eql(u8, args.items[3], "pijul")) {
+            try apricot.pijul_cli.fetch(init, stdout, args.items[4], args.items[5]);
+        } else {
+            if (args.items.len != 4) return error.InvalidArguments;
+            try fetch(init, stdout, args.items[2], args.items[3]);
+        }
+    } else if (std.mem.eql(u8, args.items[1], "verify")) {
+        if (args.items.len != 3) return error.InvalidArguments;
+        try verify(init, stdout, args.items[2]);
+    } else {
+        try stdout.print("unknown command: {s}\n\n", .{args.items[1]});
+        try printHelp(stdout);
+    }
+}
+
+fn printHelp(writer: *std.Io.Writer) !void {
+    try writer.writeAll(
+        \\Apricot carries native VCS repositories through standard code forges.
+        \\
+        \\Usage: apct <command>
+        \\
+        \\Commands:
+        \\  help       Show this help
+        \\  version    Show the Apricot version
+        \\  features   List implemented protocol surfaces
+        \\  probe URL  Discover Git smart-HTTP capabilities
+        \\  publish URL [PATH]
+        \\              Publish an exact sdt carrier and browsable projection
+        \\  publish --vcs pijul URL [PATH]
+        \\              Publish an exact Pijul carrier and browsable projection
+        \\  fetch URL PATH
+        \\              Restore the exact sdt repository into an empty path
+        \\  fetch --vcs pijul URL PATH
+        \\              Restore the exact Pijul repository into an empty path
+        \\  verify URL  Fetch and verify the exact carrier without restoring
+        \\
+        \\Authentication uses APRICOT_USERNAME and APRICOT_TOKEN.
+        \\Projection identity uses APRICOT_AUTHOR_NAME and APRICOT_AUTHOR_EMAIL.
+        \\
+    );
+}
+
+fn configuredSignature(init: std.process.Init) apricot.git_forge.Signature {
+    return .{
+        .name = init.environ_map.get("APRICOT_AUTHOR_NAME") orelse init.environ_map.get("USER") orelse "Apricot",
+        .email = init.environ_map.get("APRICOT_AUTHOR_EMAIL") orelse "apricot@localhost",
+    };
+}
+
+fn client(init: std.process.Init) apricot.git_http.Client {
+    const token = init.environ_map.get("APRICOT_TOKEN");
+    const credentials: ?apricot.http_client.Credentials = if (token) |password| .{
+        .username = init.environ_map.get("APRICOT_USERNAME") orelse "apricot",
+        .password = password,
+    } else null;
+    return .{ .allocator = init.gpa, .io = init.io, .credentials = credentials };
+}
+
+fn smart(init: std.process.Init, native_client: *apricot.git_http.Client, url: []const u8) apricot.git_transport.SmartHttp {
+    return .{
+        .allocator = init.gpa,
+        .http = native_client.http(),
+        .base_url = url,
+    };
+}
+
+fn probe(init: std.process.Init, writer: *std.Io.Writer, url: []const u8) !void {
+    var native_client = client(init);
+    defer native_client.deinit();
+    const remote = smart(init, &native_client, url);
+    const upload = remote.discover(.upload_pack) catch |err| {
+        if (native_client.last_response) |response| try writer.print("upload-pack HTTP {d}: {s}\n", .{ @backingInt(response.status), response.body });
+        return err;
+    };
+    defer upload.deinit();
+    const receive = remote.discover(.receive_pack) catch |err| {
+        if (native_client.last_response) |response| switch (response.status) {
+            .unauthorized, .proxy_auth_required => {
+                try writer.print("smart-http-v0 sha1 upload-refs={d} receive=authentication-required carrier={s}\n", .{
+                    upload.refs.len,
+                    if (upload.findRef("refs/apricot/native") == null and !upload.hasRefPrefix("refs/apricot/carriers/")) "absent" else "visible",
+                });
+                return;
+            },
+            .forbidden => {
+                try writer.print("smart-http-v0 sha1 upload-refs={d} receive=forbidden carrier={s}\n", .{
+                    upload.refs.len,
+                    if (upload.findRef("refs/apricot/native") == null and !upload.hasRefPrefix("refs/apricot/carriers/")) "absent" else "visible",
+                });
+                return;
+            },
+            else => try writer.print("receive-pack HTTP {d}: {s}\n", .{ @backingInt(response.status), response.body }),
+        };
+        return err;
+    };
+    defer receive.deinit();
+    try writer.print("smart-http-v0 sha1 receive-refs={d} upload-refs={d} atomic={s} carrier={s}\n", .{
+        receive.refs.len,
+        upload.refs.len,
+        if (receive.hasCapability("atomic")) "yes" else "no",
+        if (upload.findRef("refs/apricot/native") == null and !upload.hasRefPrefix("refs/apricot/carriers/")) "absent" else "visible",
+    });
+}
+
+fn publish(init: std.process.Init, writer: *std.Io.Writer, url: []const u8, path: []const u8) !void {
+    const absolute_path = try absolutePath(init, path);
+    defer init.gpa.free(absolute_path);
+    var captured = try apricot.sdt_codec.capture(init.gpa, init.io, absolute_path, url);
+    defer captured.deinit(init.gpa);
+    var native_client = client(init);
+    defer native_client.deinit();
+    const remote = smart(init, &native_client, url);
+    const timestamp: i64 = @intCast(std.Io.Clock.real.now(init.io).toSeconds());
+    const result = try apricot.git_forge.publish(
+        init.gpa,
+        remote,
+        "main",
+        captured.encoded.bytes,
+        captured.encoded.root,
+        captured.projection,
+        "Apricot projection",
+        .{ .name = "Apricot", .email = "apricot@localhost" },
+        timestamp,
+    );
+    var commit_hex: [40]u8 = undefined;
+    try writer.print("published {s} carrier {x}\n", .{ result.commit.format(&commit_hex), result.carrier_root.bytes });
+}
+
+fn fetch(init: std.process.Init, writer: *std.Io.Writer, url: []const u8, destination: []const u8) !void {
+    const absolute_destination = try absolutePath(init, destination);
+    defer init.gpa.free(absolute_destination);
+    var native_client = client(init);
+    defer native_client.deinit();
+    const remote = smart(init, &native_client, url);
+    const branch = try apricot.git_forge.defaultBranch(init.gpa, remote);
+    defer init.gpa.free(branch);
+    const fetched = try apricot.git_forge.fetch(init.gpa, remote, branch);
+    defer fetched.deinit(init.gpa);
+    try apricot.sdt_codec.restore(init.gpa, init.io, absolute_destination, fetched.carrier_bytes, fetched.carrier_root);
+    var commit_hex: [40]u8 = undefined;
+    try writer.print("restored {s} with byte-lossless carrier {x}\n", .{ fetched.commit.format(&commit_hex), fetched.carrier_root.bytes });
+}
+
+fn verify(init: std.process.Init, writer: *std.Io.Writer, url: []const u8) !void {
+    var native_client = client(init);
+    defer native_client.deinit();
+    const remote = smart(init, &native_client, url);
+    const branch = try apricot.git_forge.defaultBranch(init.gpa, remote);
+    defer init.gpa.free(branch);
+    const fetched = try apricot.git_forge.fetch(init.gpa, remote, branch);
+    defer fetched.deinit(init.gpa);
+    var commit_hex: [40]u8 = undefined;
+    try writer.print("verified {s} carrier {x}\n", .{ fetched.commit.format(&commit_hex), fetched.carrier_root.bytes });
+}
+
+fn absolutePath(init: std.process.Init, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return init.gpa.dupe(u8, path);
+    const cwd = try std.process.currentPathAlloc(init.io, init.gpa);
+    defer init.gpa.free(cwd);
+    return std.fs.path.resolve(init.gpa, &.{ cwd, path });
+}
+   ¤  ûQ      src/pijul_adapter.zigconst std = @import("std");
+const contract = @import("adapter.zig");
+const filesystem = @import("filesystem_adapter.zig");
+
+pub const EntryKind = filesystem.EntryKind;
+pub const Entry = filesystem.Entry;
+pub const Archive = filesystem.Archive;
+
+const capabilities = [_]contract.Capability{
+    .{ .name = "opaque-native-repository", .support = .required },
+    .{ .name = "change-graph", .support = .required },
+    .{ .name = "channels", .support = .required },
+    .{ .name = "filesystem-executable-bit", .support = .required },
+    .{ .name = "filesystem-symbolic-link", .support = .required },
+    .{ .name = "foreign-operation-import", .support = .unsupported },
+    .{ .name = "commit-dag", .support = .unsupported },
+};
+const exclusions = [_]contract.ClosureExclusion{
+    .{ .namespace = "filesystem.timestamps", .reason = "not authoritative to Pijul repository semantics", .affects_semantics = false },
+    .{ .namespace = "filesystem.ownership", .reason = "host-local identity metadata", .affects_semantics = false },
+    .{ .namespace = "filesystem.extended-attributes", .reason = "not authoritative to Pijul repository semantics", .affects_semantics = false },
+    .{ .namespace = "pijul.user-credentials", .reason = "user identities and private keys are external credentials", .affects_semantics = false },
+    .{ .namespace = "worktree.untracked", .reason = "untracked and ignored worktree paths are non-authoritative and may contain credentials", .affects_semantics = false },
+    .{ .namespace = "other-vcs.metadata", .reason = "co-located metadata owned by another version control system", .affects_semantics = false },
+};
+const path_exclusions = [_]filesystem.PathExclusion{
+    .{ .path = ".git" },
+    .{ .path = ".sdt" },
+    .{ .path = ".jj" },
+};
+var tracked_provider_context: u8 = 0;
+
+pub const PijulAdapter = struct {
+    core: filesystem.FilesystemAdapter,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, repository_path: []const u8, restore_path: []const u8) PijulAdapter {
+        return .{ .core = core(allocator, io, repository_path, restore_path, definition(null)) };
+    }
+
+    pub fn initWithTrackedPaths(allocator: std.mem.Allocator, io: std.Io, repository_path: []const u8, restore_path: []const u8, tracked_paths: []const []const u8) PijulAdapter {
+        return .{ .core = core(allocator, io, repository_path, restore_path, definition(tracked_paths)) };
+    }
+
+    pub fn deinit(self: *PijulAdapter) void {
+        self.core.deinit();
+    }
+
+    pub fn adapter(self: *PijulAdapter) contract.Adapter {
+        return self.core.adapter();
+    }
+};
+
+fn core(allocator: std.mem.Allocator, io: std.Io, repository_path: []const u8, restore_path: []const u8, value: filesystem.Definition) filesystem.FilesystemAdapter {
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .repository_path = repository_path,
+        .restore_path = restore_path,
+        .definition = value,
+    };
+}
+
+fn definition(tracked_paths: ?[]const []const u8) filesystem.Definition {
+    return .{
+        .vcs = "pijul",
+        .format_version = "filesystem-archive-v1",
+        .id_scheme = "apricot-pijul-archive-sha256-v1",
+        .object_kind = "pijul-repository-archive",
+        .archive_magic = "APCTPIJ1",
+        .metadata_roots = &.{".pijul"},
+        .tracked_paths = tracked_paths orelse &.{},
+        .tracked_provider = if (tracked_paths == null) .{ .context = &tracked_provider_context, .listFn = listTrackedPaths } else null,
+        .path_exclusions = &path_exclusions,
+        .capabilities = &capabilities,
+        .closure_exclusions = &exclusions,
+        .projection_namespace = "channels",
+        .projection_name = "current",
+        .foreign_refusal_reason = "foreign projection changes require an explicit Pijul import policy",
+        .limits = .{ .max_total_path_bytes = @as(u64, std.fs.max_path_bytes) * 1_000_000 },
+    };
+}
+
+pub fn repositoryId(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8) ![]u8 {
+    const bytes = try captureRepository(allocator, io, absolute_path);
+    return repositoryIdFromArchive(allocator, bytes);
+}
+
+pub fn repositoryIdWithTrackedPaths(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8, tracked_paths: []const []const u8) ![]u8 {
+    const bytes = try captureRepositoryFromPaths(allocator, io, absolute_path, tracked_paths);
+    return repositoryIdFromArchive(allocator, bytes);
+}
+
+fn repositoryIdFromArchive(allocator: std.mem.Allocator, bytes: []u8) ![]u8 {
+    defer allocator.free(bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.allocPrint(allocator, "pijul:{x}", .{digest});
+}
+
+pub fn captureRepository(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8) ![]u8 {
+    return filesystem.captureStable(allocator, io, absolute_path, definition(null));
+}
+
+pub fn captureRepositoryFromPaths(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8, tracked_paths: []const []const u8) ![]u8 {
+    return filesystem.captureStable(allocator, io, absolute_path, definition(tracked_paths));
+}
+
+pub fn decodeArchive(allocator: std.mem.Allocator, bytes: []const u8) !Archive {
+    return filesystem.decodeArchive(allocator, bytes, definition(&.{}));
+}
+
+pub fn restoreRepository(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8, bytes: []const u8) !void {
+    return filesystem.restoreArchive(allocator, io, absolute_path, bytes, definition(&.{}));
+}
+
+fn listTrackedPaths(_: *anyopaque, allocator: std.mem.Allocator, io: std.Io, repository_path: []const u8, sink: filesystem.TrackedPathSink) !void {
+    try rejectAmbiguousRepositoryPaths(allocator, io, repository_path);
+    const result = std.process.run(allocator, io, .{
+        .argv = &.{ "pijul", "list", "--repository", repository_path },
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
+    }) catch |err| return switch (err) {
+        error.FileNotFound => error.PijulExecutableNotFound,
+        error.StreamTooLong => error.PijulOutputLimitExceeded,
+        else => err,
+    };
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    switch (result.term) {
+        .exited => |status| if (status != 0) return error.PijulListFailed,
+        else => return error.PijulListFailed,
+    }
+    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    while (lines.next()) |raw_line| {
+        const path = std.mem.trimEnd(u8, raw_line, "\r");
+        if (path.len == 0) continue;
+        if (!validRelativePath(path) or isMetadataPath(path) or isExcludedTree(path)) return error.InvalidTrackedPath;
+        try sink.add(path);
+    }
+}
+
+fn rejectAmbiguousRepositoryPaths(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8) !void {
+    var directory = try std.Io.Dir.openDirAbsolute(io, absolute_path, .{ .iterate = true });
+    defer directory.close(io);
+    var walker = try directory.walkSelectively(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |walked| {
+        if (std.mem.indexOfAny(u8, walked.path, "\r\n") != null) return error.AmbiguousTrackedPathOutput;
+        if (walked.kind == .directory) try walker.enter(io, walked);
+    }
+}
+
+fn validRelativePath(path: []const u8) bool {
+    if (path.len == 0 or std.fs.path.isAbsolute(path)) return false;
+    if (std.mem.indexOfScalar(u8, path, 0) != null or std.mem.indexOfScalar(u8, path, '\\') != null) return false;
+    var components = std.mem.splitScalar(u8, path, '/');
+    while (components.next()) |component| {
+        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
+    }
+    return true;
+}
+
+fn isMetadataPath(path: []const u8) bool {
+    return std.mem.eql(u8, path, ".pijul") or std.mem.startsWith(u8, path, ".pijul/");
+}
+
+fn isExcludedTree(path: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, path, '/') != null) return false;
+    return std.mem.eql(u8, path, ".git") or std.mem.eql(u8, path, ".sdt") or std.mem.eql(u8, path, ".jj");
+}
+
+fn containsEntry(entries: []const Entry, path: []const u8) bool {
+    for (entries) |entry| if (std.mem.eql(u8, entry.path, path)) return true;
+    return false;
+}
+
+fn appendInt(list: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime T: type, value: T) !void {
+    var buffer: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &buffer, value, .little);
+    try list.appendSlice(allocator, &buffer);
+}
+
+fn appendGoldenEntry(list: *std.ArrayList(u8), allocator: std.mem.Allocator, kind: EntryKind, path: []const u8, mode: u32, data: []const u8) !void {
+    try list.append(allocator, @backingInt(kind));
+    try appendInt(list, allocator, u32, @intCast(path.len));
+    try appendInt(list, allocator, u32, mode);
+    try appendInt(list, allocator, u64, data.len);
+    try list.appendSlice(allocator, path);
+    try list.appendSlice(allocator, data);
+}
+
+test "Pijul archive preserves metadata worktree bytes modes directories and symlinks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var source = std.testing.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    try source.dir.createDirPath(io, ".pijul/pristine");
+    try source.dir.createDirPath(io, ".pijul/changes/AA");
+    try source.dir.createDirPath(io, "src");
+    try source.dir.writeFile(io, .{ .sub_path = ".pijul/pristine/db", .data = "\x00\xffpristine" });
+    try source.dir.writeFile(io, .{ .sub_path = ".pijul/changes/AA/change", .data = "\xff\x00change" });
+    try source.dir.writeFile(io, .{ .sub_path = "src/main", .data = "#!/bin/sh\n" });
+    try source.dir.writeFile(io, .{ .sub_path = ".ignore", .data = ".env\n" });
+    try source.dir.writeFile(io, .{ .sub_path = ".env", .data = "PRIVATE_TOKEN=must-not-leak" });
+    var executable = try source.dir.openFile(io, "src/main", .{ .mode = .read_write });
+    try executable.setPermissions(io, .fromMode(0o751));
+    executable.close(io);
+    try source.dir.symLink(io, "src/main", "current", .{});
+    const source_path = try source.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(source_path);
+    const tracked_paths = [_][]const u8{ "src/main", "current" };
+    const archive = try captureRepositoryFromPaths(allocator, io, source_path, &tracked_paths);
+    defer allocator.free(archive);
+    var decoded = try decodeArchive(allocator, archive);
+    defer decoded.deinit(allocator);
+    try std.testing.expect(!containsEntry(decoded.entries, ".env"));
+    try std.testing.expect(!containsEntry(decoded.entries, ".ignore"));
+    try std.testing.expect(std.mem.indexOf(u8, archive, "PRIVATE_TOKEN=must-not-leak") == null);
+    var destination = std.testing.tmpDir(.{ .iterate = true });
+    defer destination.cleanup();
+    const destination_path = try destination.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(destination_path);
+    try restoreRepository(allocator, io, destination_path, archive);
+    const second = try captureRepositoryFromPaths(allocator, io, destination_path, &tracked_paths);
+    defer allocator.free(second);
+    try std.testing.expectEqualSlices(u8, archive, second);
+    const pristine = try destination.dir.readFileAlloc(io, ".pijul/pristine/db", allocator, .unlimited);
+    defer allocator.free(pristine);
+    try std.testing.expectEqualSlices(u8, "\x00\xffpristine", pristine);
+    const executable_stat = try destination.dir.statFile(io, "src/main", .{});
+    try std.testing.expectEqual(@as(u32, 0o751), @as(u32, @intCast(executable_stat.permissions.toMode() & 0o777)));
+    var target: [32]u8 = undefined;
+    const target_len = try destination.dir.readLink(io, "current", &target);
+    try std.testing.expectEqualSlices(u8, "src/main", target[0..target_len]);
+}
+
+test "Pijul shared encoder preserves the pre-refactor APCTPIJ1 bytes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var source = std.testing.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    try source.dir.createDirPath(io, ".pijul");
+    try source.dir.writeFile(io, .{ .sub_path = ".pijul/state", .data = "native\x00state" });
+    try source.dir.writeFile(io, .{ .sub_path = "work", .data = "working\n" });
+    const source_path = try source.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(source_path);
+    const actual = try captureRepositoryFromPaths(allocator, io, source_path, &.{"work"});
+    defer allocator.free(actual);
+    const root_stat = try source.dir.statFile(io, ".", .{});
+    const metadata_stat = try source.dir.statFile(io, ".pijul", .{});
+    const state_stat = try source.dir.statFile(io, ".pijul/state", .{});
+    const work_stat = try source.dir.statFile(io, "work", .{});
+    var golden: std.ArrayList(u8) = .empty;
+    defer golden.deinit(allocator);
+    try golden.appendSlice(allocator, "APCTPIJ1");
+    try appendInt(&golden, allocator, u32, @intCast(root_stat.permissions.toMode() & 0o7777));
+    try appendInt(&golden, allocator, u64, 3);
+    try appendGoldenEntry(&golden, allocator, .directory, ".pijul", @intCast(metadata_stat.permissions.toMode() & 0o7777), "");
+    try appendGoldenEntry(&golden, allocator, .file, ".pijul/state", @intCast(state_stat.permissions.toMode() & 0o7777), "native\x00state");
+    try appendGoldenEntry(&golden, allocator, .file, "work", @intCast(work_stat.permissions.toMode() & 0o7777), "working\n");
+    try std.testing.expectEqualSlices(u8, golden.items, actual);
+}
+
+test "Pijul adapter enumerates and restores one authoritative native object" {
+    const Collector = struct {
+        object: ?contract.NativeObject = null,
+
+        fn emit(context: *anyopaque, object: contract.NativeObject) !void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.object = object;
+        }
+
+        fn get(context: *anyopaque, id: contract.NativeId) !?contract.NativeObject {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.object) |object| if (object.id.eql(id)) return object;
+            return null;
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var source = std.testing.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    try source.dir.createDirPath(io, ".pijul/pristine");
+    try source.dir.writeFile(io, .{ .sub_path = ".pijul/pristine/db", .data = "native-pristine" });
+    try source.dir.writeFile(io, .{ .sub_path = "dirty", .data = "unrecorded-worktree-state" });
+    const source_path = try source.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(source_path);
+    var destination = std.testing.tmpDir(.{ .iterate = true });
+    defer destination.cleanup();
+    const destination_path = try destination.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(destination_path);
+    const tracked_paths = [_][]const u8{"dirty"};
+    var implementation = PijulAdapter.initWithTrackedPaths(allocator, io, source_path, destination_path, &tracked_paths);
+    defer implementation.deinit();
+    const adapter_value = implementation.adapter();
+    const snapshot_value = try adapter_value.snapshot();
+    try std.testing.expectEqualStrings("pijul", snapshot_value.vcs);
+    try std.testing.expectEqual(contract.PreservationTier.byte_lossless, snapshot_value.closure.tier);
+    var collector = Collector{};
+    try adapter_value.enumerate(snapshot_value.roots, .{ .context = &collector, .emitFn = Collector.emit });
+    const report = try adapter_value.restore(snapshot_value, .{ .context = &collector, .getFn = Collector.get });
+    try std.testing.expectEqual(contract.PreservationTier.byte_lossless, report.verified_tier);
+    const dirty = try destination.dir.readFileAlloc(io, "dirty", allocator, .unlimited);
+    defer allocator.free(dirty);
+    try std.testing.expectEqualSlices(u8, "unrecorded-worktree-state", dirty);
+}
+
+test "Pijul archive rejects traversal and symlink descendants" {
+    const allocator = std.testing.allocator;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    try bytes.appendSlice(allocator, "APCTPIJ1");
+    try appendInt(&bytes, allocator, u32, 0o755);
+    try appendInt(&bytes, allocator, u64, 1);
+    try bytes.append(allocator, @backingInt(EntryKind.file));
+    try appendInt(&bytes, allocator, u32, 4);
+    try appendInt(&bytes, allocator, u32, 0o644);
+    try appendInt(&bytes, allocator, u64, 1);
+    try bytes.appendSlice(allocator, "../x");
+    try bytes.append(allocator, 'x');
+    try std.testing.expectError(error.InvalidArchivePath, decodeArchive(allocator, bytes.items));
+
+    bytes.clearRetainingCapacity();
+    try bytes.appendSlice(allocator, "APCTPIJ1");
+    try appendInt(&bytes, allocator, u32, 0o755);
+    try appendInt(&bytes, allocator, u64, 3);
+    const fixture = [_]struct { EntryKind, []const u8, []const u8 }{
+        .{ .directory, ".pijul", "" },
+        .{ .symlink, "link", "target" },
+        .{ .file, "link/child", "x" },
+    };
+    for (fixture) |value| {
+        try bytes.append(allocator, @backingInt(value[0]));
+        try appendInt(&bytes, allocator, u32, @intCast(value[1].len));
+        try appendInt(&bytes, allocator, u32, 0o755);
+        try appendInt(&bytes, allocator, u64, value[2].len);
+        try bytes.appendSlice(allocator, value[1]);
+        try bytes.appendSlice(allocator, value[2]);
+    }
+    try std.testing.expectError(error.ArchivePathTraversesSymlink, decodeArchive(allocator, bytes.items));
+}
+
+test "Pijul restore refuses nonempty targets without modifying them" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var source = std.testing.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    try source.dir.createDirPath(io, ".pijul");
+    try source.dir.writeFile(io, .{ .sub_path = ".pijul/config", .data = "channel = 'main'" });
+    const source_path = try source.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(source_path);
+    const archive = try captureRepositoryFromPaths(allocator, io, source_path, &.{});
+    defer allocator.free(archive);
+    var destination = std.testing.tmpDir(.{ .iterate = true });
+    defer destination.cleanup();
+    try destination.dir.writeFile(io, .{ .sub_path = "existing", .data = "keep" });
+    const destination_path = try destination.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(destination_path);
+    try std.testing.expectError(error.RestoreTargetNotEmpty, restoreRepository(allocator, io, destination_path, archive));
+    const existing = try destination.dir.readFileAlloc(io, "existing", allocator, .unlimited);
+    defer allocator.free(existing);
+    try std.testing.expectEqualSlices(u8, "keep", existing);
+}
+
+test "Pijul repository identity is deterministic and changes with native state" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var source = std.testing.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    try source.dir.createDirPath(io, ".pijul");
+    try source.dir.writeFile(io, .{ .sub_path = ".pijul/config.toml", .data = "channel = 'main'" });
+    const source_path = try source.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(source_path);
+    const first = try repositoryIdWithTrackedPaths(allocator, io, source_path, &.{});
+    defer allocator.free(first);
+    const second = try repositoryIdWithTrackedPaths(allocator, io, source_path, &.{});
+    defer allocator.free(second);
+    try std.testing.expectEqualSlices(u8, first, second);
+    try std.testing.expect(std.mem.startsWith(u8, first, "pijul:"));
+    try source.dir.writeFile(io, .{ .sub_path = ".pijul/config.toml", .data = "channel = 'feature'" });
+    const changed = try repositoryIdWithTrackedPaths(allocator, io, source_path, &.{});
+    defer allocator.free(changed);
+    try std.testing.expect(!std.mem.eql(u8, first, changed));
+}
+
+test "Pijul foreign projection mutation is refused" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var source = std.testing.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    try source.dir.createDirPath(io, ".pijul");
+    const source_path = try source.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(source_path);
+    var implementation = PijulAdapter.init(allocator, io, source_path, source_path);
+    defer implementation.deinit();
+    const result = try implementation.adapter().inspectForeign(.{
+        .kind = "forge-push",
+        .base_projection = "old",
+        .observed_projection = "new",
+        .evidence_media_type = "application/octet-stream",
+        .evidence = "mutation",
+    });
+    try std.testing.expect(result == .refused);
+    try std.testing.expectEqualStrings("foreign projection changes require an explicit Pijul import policy", result.refused.reason);
+}
+   ¤  j      src/pijul_cli.zigconst std = @import("std");
+const git_http = @import("git_http.zig");
+const git_transport = @import("git_transport.zig");
+const host = @import("host.zig");
+const http_client = @import("http_client.zig");
+const workflow = @import("pijul_workflow.zig");
+
+pub fn main(init: std.process.Init) !void {
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(init.gpa);
+    var iterator = init.minimal.args.iterate();
+    defer iterator.deinit();
+    while (iterator.next()) |argument| try args.append(init.gpa, argument);
+    if (args.items.len != 4) return error.InvalidArguments;
+    var output_buffer: [4096]u8 = undefined;
+    var output_writer = std.Io.File.stdout().writerStreaming(init.io, &output_buffer);
+    const output = &output_writer.interface;
+    defer output.flush() catch {};
+    if (std.mem.eql(u8, args.items[1], "publish")) {
+        const name = init.environ_map.get("APRICOT_AUTHOR_NAME") orelse return error.MissingAuthorIdentity;
+        const email = init.environ_map.get("APRICOT_AUTHOR_EMAIL") orelse return error.MissingAuthorIdentity;
+        try publish(init, output, args.items[2], args.items[3], .{ .name = name, .email = email });
+    } else if (std.mem.eql(u8, args.items[1], "fetch")) {
+        try fetch(init, output, args.items[2], args.items[3]);
+    } else {
+        return error.InvalidArguments;
+    }
+}
+
+pub fn publish(init: std.process.Init, writer: *std.Io.Writer, remote: []const u8, path: []const u8, signature: @import("git_forge.zig").Signature) !void {
+    const absolute_path = try absolutePath(init, path);
+    defer init.gpa.free(absolute_path);
+    var runtime = Runtime.init(init);
+    defer runtime.deinit();
+    const timestamp: i64 = @intCast(std.Io.Clock.real.now(init.io).toSeconds());
+    const result = try workflow.publish(init.gpa, init.io, runtime.callbacks(), .{
+        .remote = remote,
+        .repository_path = absolute_path,
+        .repository_id = remote,
+        .signature = signature,
+        .timestamp = timestamp,
+    });
+    var commit_hex: [40]u8 = undefined;
+    try writer.print("published Pijul repository {s} carrier {x}\n", .{ result.projection_commit.format(&commit_hex), result.carrier_root.bytes });
+}
+
+pub fn fetch(init: std.process.Init, writer: *std.Io.Writer, remote: []const u8, destination: []const u8) !void {
+    const absolute_destination = try absolutePath(init, destination);
+    defer init.gpa.free(absolute_destination);
+    var runtime = Runtime.init(init);
+    defer runtime.deinit();
+    const result = try workflow.fetchAndRestore(init.gpa, init.io, runtime.callbacks(), .{
+        .remote = remote,
+        .destination_path = absolute_destination,
+    });
+    var commit_hex: [40]u8 = undefined;
+    try writer.print("restored Pijul repository {s} with byte-lossless carrier {x}\n", .{ result.projection_commit.format(&commit_hex), result.carrier_root.bytes });
+}
+
+const Runtime = struct {
+    client: git_http.Client,
+
+    fn init(process_init: std.process.Init) Runtime {
+        const token = process_init.environ_map.get("APRICOT_TOKEN") orelse process_init.environ_map.get("GIT_TOKEN") orelse process_init.environ_map.get("GITHUB_TOKEN");
+        const credentials: ?http_client.Credentials = if (token) |password| .{
+            .username = process_init.environ_map.get("APRICOT_USERNAME") orelse "apricot",
+            .password = password,
+        } else null;
+        return .{ .client = .{ .allocator = process_init.gpa, .io = process_init.io, .credentials = credentials } };
+    }
+
+    fn deinit(self: *Runtime) void {
+        self.client.deinit();
+    }
+
+    fn callbacks(self: *Runtime) host.Callbacks {
+        return .{ .context = self, .http = request };
+    }
+
+    fn request(context: *anyopaque, request_value: host.HttpRequest) !host.HttpResponse {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        const headers = try self.client.allocator.alloc(git_transport.Header, request_value.headers.len);
+        defer self.client.allocator.free(headers);
+        for (request_value.headers, 0..) |header, index| headers[index] = .{ .name = header.name, .value = header.value };
+        const response = try self.client.http().request(.{
+            .method = switch (request_value.method) {
+                .get => .get,
+                .post => .post,
+            },
+            .url = request_value.url,
+            .headers = headers,
+            .body = request_value.body,
+            .max_response_bytes = request_value.max_response_bytes,
+        });
+        return .{
+            .status = response.status,
+            .content_type = response.content_type,
+            .body = response.body,
+        };
+    }
+};
+
+fn absolutePath(init: std.process.Init, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return init.gpa.dupe(u8, path);
+    const cwd = try std.process.currentPathAlloc(init.io, init.gpa);
+    defer init.gpa.free(cwd);
+    return std.fs.path.resolve(init.gpa, &.{ cwd, path });
+}
+   ¤  ï      src/pijul_workflow.zigconst std = @import("std");
+const api = @import("api.zig");
+const carrier = @import("carrier.zig");
+const forge = @import("git_forge.zig");
+const git = @import("git_transport.zig");
+const host = @import("host.zig");
+const pijul = @import("pijul_adapter.zig");
+
+pub const adapter_name = "pijul";
+pub const archive_kind = "pijul-repository-archive";
+
+pub const PublishOptions = struct {
+    remote: []const u8,
+    repository_path: []const u8,
+    repository_id: []const u8,
+    branch: []const u8 = "main",
+    signature: forge.Signature,
+    timestamp: i64,
+    carrier_limits: carrier.Limits = .{},
+    git_limits: git.Limits = .{},
+};
+
+pub const RestoreOptions = struct {
+    remote: []const u8,
+    destination_path: []const u8,
+    branch: []const u8 = "main",
+    carrier_limits: carrier.Limits = .{},
+    git_limits: git.Limits = .{},
+};
+
+pub const Restored = struct {
+    projection_commit: git.Oid,
+    carrier_root: carrier.ContentId,
+};
+
+pub fn publish(allocator: std.mem.Allocator, io: std.Io, callbacks: host.Callbacks, options: PublishOptions) !api.PublishResult {
+    if (options.repository_path.len == 0) return error.InvalidRepositoryPath;
+    if (options.repository_id.len == 0) return error.InvalidRepositoryIdentity;
+    var implementation = pijul.PijulAdapter.init(allocator, io, options.repository_path, options.repository_path);
+    defer implementation.deinit();
+    var engine = api.Engine.init(allocator, callbacks);
+    defer engine.deinit();
+    try engine.registerAdapter(.{ .name = adapter_name, .implementation = implementation.adapter() });
+    return engine.publish(.{
+        .adapter_name = adapter_name,
+        .remote = options.remote,
+        .branch = options.branch,
+        .repository_id = options.repository_id,
+        .signature = options.signature,
+        .timestamp = options.timestamp,
+        .carrier_limits = options.carrier_limits,
+        .git_limits = options.git_limits,
+    });
+}
+
+pub fn fetchAndRestore(allocator: std.mem.Allocator, io: std.Io, callbacks: host.Callbacks, options: RestoreOptions) !Restored {
+    if (options.destination_path.len == 0) return error.InvalidRepositoryPath;
+    var engine = api.Engine.init(allocator, callbacks);
+    defer engine.deinit();
+    const fetched = try engine.fetch(.{
+        .remote = options.remote,
+        .branch = options.branch,
+        .git_limits = options.git_limits,
+    });
+    defer fetched.deinit(allocator);
+    try restoreCarrier(allocator, io, options.destination_path, fetched.carrier_root, fetched.carrier_bytes, options.carrier_limits);
+    return .{
+        .projection_commit = fetched.projection_commit,
+        .carrier_root = fetched.carrier_root,
+    };
+}
+
+pub fn restoreCarrier(allocator: std.mem.Allocator, io: std.Io, destination_path: []const u8, expected_root: carrier.ContentId, encoded: []const u8, limits: carrier.Limits) !void {
+    if (destination_path.len == 0) return error.InvalidRepositoryPath;
+    try carrier.verifyEncoded(expected_root, encoded, limits);
+    var decoded = try carrier.decode(allocator, encoded, limits);
+    defer decoded.deinit(allocator);
+    if (!std.mem.eql(u8, decoded.manifest.vcs, adapter_name)) return error.AdapterIdentityMismatch;
+    if (decoded.manifest.objects.len != 1) return error.InvalidPijulCarrier;
+    const object = decoded.manifest.objects[0];
+    if (!std.mem.eql(u8, try decodedObjectKind(object.object_type), archive_kind)) return error.InvalidPijulCarrier;
+    var referenced = false;
+    for (decoded.manifest.refs) |native_ref| {
+        if (std.mem.eql(u8, native_ref.target_native_id, object.native_id)) referenced = true;
+    }
+    if (!referenced) return error.InvalidPijulCarrier;
+    try pijul.restoreRepository(allocator, io, destination_path, object.bytes);
+}
+
+fn decodedObjectKind(encoded: []const u8) ![]const u8 {
+    if (encoded.len < 8) return error.MalformedAdapterMetadata;
+    const kind_length: usize = std.mem.readInt(u32, encoded[0..4], .big);
+    const kind_end = std.math.add(usize, 4, kind_length) catch return error.MalformedAdapterMetadata;
+    const count_end = std.math.add(usize, kind_end, 4) catch return error.MalformedAdapterMetadata;
+    if (kind_length == 0 or count_end > encoded.len) return error.MalformedAdapterMetadata;
+    if (std.mem.readInt(u32, encoded[kind_end..][0..4], .big) != 0 or count_end != encoded.len) return error.InvalidPijulCarrier;
+    return encoded[4..kind_end];
+}
+
+test "Pijul workflow decodes opaque archive object metadata" {
+    var encoded: [4 + archive_kind.len + 4]u8 = undefined;
+    std.mem.writeInt(u32, encoded[0..4], archive_kind.len, .big);
+    @memcpy(encoded[4 .. 4 + archive_kind.len], archive_kind);
+    std.mem.writeInt(u32, encoded[4 + archive_kind.len ..][0..4], 0, .big);
+    try std.testing.expectEqualStrings(archive_kind, try decodedObjectKind(&encoded));
+}
+
+test "Pijul workflow rejects dependent and malformed archive objects" {
+    var dependent: [4 + archive_kind.len + 4]u8 = undefined;
+    std.mem.writeInt(u32, dependent[0..4], archive_kind.len, .big);
+    @memcpy(dependent[4 .. 4 + archive_kind.len], archive_kind);
+    std.mem.writeInt(u32, dependent[4 + archive_kind.len ..][0..4], 1, .big);
+    try std.testing.expectError(error.InvalidPijulCarrier, decodedObjectKind(&dependent));
+    try std.testing.expectError(error.MalformedAdapterMetadata, decodedObjectKind("short"));
+}
+   ¤  µP      src/repository.zigconst std = @import("std");
+const adapter = @import("adapter.zig");
+const carrier = @import("carrier.zig");
+const edge = @import("edge.zig");
+
+pub const native_root_ref = edge.RefId{ .scope = .native, .name = "apricot/root" };
+pub const projection_root_ref = edge.RefId{ .scope = .projection, .name = "apricot/projection" };
+
+pub const RepositoryError = error{
+    AbortedTransaction,
+    CarrierRootMismatch,
+    CorruptCarrier,
+    MissingCarrier,
+    MissingCarrierRef,
+    ProjectionChanged,
+    RefusedForeignProjection,
+    RequiresForeignResolution,
+    UnsupportedHashAlgorithm,
+};
+
+pub const Revision = struct {
+    carrier_object: edge.ObjectId,
+    carrier_root: carrier.ContentId,
+    projection_object: edge.ObjectId,
+};
+
+pub const Publication = struct {
+    transaction: edge.TransactionId,
+    carrier_bytes: []const u8,
+    carrier_root: carrier.ContentId,
+    projection_bytes: []const u8,
+    expected_carrier: ?edge.ObjectId,
+    expected_projection: ?edge.ObjectId,
+};
+
+pub const PublicationResult = struct {
+    revision: Revision,
+    projection_mode: edge.UpdateMode,
+    commit_mode: edge.UpdateMode,
+};
+
+pub const FetchedCarrier = struct {
+    object_id: edge.ObjectId,
+    encoded: []const u8,
+    root: carrier.ContentId,
+};
+
+pub const ProjectionState = union(enum) {
+    clean,
+    importable: struct { strategy: []const u8 },
+    requires_resolution: struct { reason: []const u8 },
+    refused: struct { reason: []const u8 },
+};
+
+pub const RecoveryResult = union(enum) {
+    published: PublicationResult,
+    already_complete: Revision,
+};
+
+pub const NativeObjectDecoder = struct {
+    context: *anyopaque,
+    decodeFn: *const fn (context: *anyopaque, object: carrier.NativeObject) anyerror!adapter.NativeObject,
+
+    pub fn decode(self: NativeObjectDecoder, object: carrier.NativeObject) !adapter.NativeObject {
+        return self.decodeFn(self.context, object);
+    }
+};
+
+pub const RestoreResult = struct {
+    carrier_root: carrier.ContentId,
+    report: adapter.RestoreReport,
+};
+
+pub const Repository = struct {
+    forge: edge.Edge,
+    limits: carrier.Limits = .{},
+    policy: edge.UpdatePolicy = .prefer_atomic,
+
+    pub fn publish(self: Repository, publication: Publication) !PublicationResult {
+        const plan_data = try self.makePlan(publication);
+        const plan = plan_data.publicationPlan(publication.transaction);
+        try self.forge.prepare(plan);
+        const projected = self.forge.project(plan, self.policy) catch |err| {
+            self.forge.abort(publication.transaction) catch {};
+            return err;
+        };
+        const committed = self.forge.commit(plan, self.policy) catch |err| return err;
+        return .{
+            .revision = plan_data.revision,
+            .projection_mode = projected.mode,
+            .commit_mode = committed.mode,
+        };
+    }
+
+    pub fn recover(self: Repository, publication: Publication) !RecoveryResult {
+        const plan_data = try self.makePlan(publication);
+        const plan = plan_data.publicationPlan(publication.transaction);
+        const phase = self.forge.transactionPhase(publication.transaction) orelse {
+            return .{ .published = try self.publish(publication) };
+        };
+        return switch (phase) {
+            .prepare => blk: {
+                const projected = try self.forge.project(plan, self.policy);
+                const committed = try self.forge.commit(plan, self.policy);
+                break :blk .{ .published = .{
+                    .revision = plan_data.revision,
+                    .projection_mode = projected.mode,
+                    .commit_mode = committed.mode,
+                } };
+            },
+            .project => blk: {
+                const committed = try self.forge.commit(plan, self.policy);
+                break :blk .{ .published = .{
+                    .revision = plan_data.revision,
+                    .projection_mode = committed.mode,
+                    .commit_mode = committed.mode,
+                } };
+            },
+            .commit => .{ .already_complete = plan_data.revision },
+            .abort => error.AbortedTransaction,
+        };
+    }
+
+    pub fn fetch(self: Repository) !FetchedCarrier {
+        const object_id = self.forge.readRef(native_root_ref) orelse return error.MissingCarrierRef;
+        const encoded = self.forge.getObject(object_id) orelse return error.MissingCarrier;
+        const root = carrier.computeRoot(encoded);
+        carrier.verifyEncoded(root, encoded, self.limits) catch return error.CorruptCarrier;
+        return .{ .object_id = object_id, .encoded = encoded, .root = root };
+    }
+
+    pub fn fetchExact(self: Repository, expected: carrier.ContentId) !FetchedCarrier {
+        const fetched = try self.fetch();
+        if (!fetched.root.eql(expected)) return error.CarrierRootMismatch;
+        return fetched;
+    }
+
+    pub fn decodeFetched(self: Repository, allocator: std.mem.Allocator, fetched: FetchedCarrier) !carrier.OwnedManifest {
+        carrier.verifyEncoded(fetched.root, fetched.encoded, self.limits) catch return error.CorruptCarrier;
+        return carrier.decode(allocator, fetched.encoded, self.limits) catch return error.CorruptCarrier;
+    }
+
+    pub fn restore(
+        self: Repository,
+        allocator: std.mem.Allocator,
+        vcs_adapter: adapter.Adapter,
+        snapshot: adapter.Snapshot,
+        expected: carrier.ContentId,
+        decoder: NativeObjectDecoder,
+    ) !RestoreResult {
+        const fetched = try self.fetchExact(expected);
+        var decoded = try self.decodeFetched(allocator, fetched);
+        defer decoded.deinit(allocator);
+        var source_context = RestoreSource{
+            .objects = decoded.manifest.objects,
+            .decoder = decoder,
+        };
+        const report = try vcs_adapter.restore(snapshot, .{
+            .context = &source_context,
+            .getFn = RestoreSource.get,
+        });
+        if (!report.verified_tier.satisfies(snapshot.closure.tier)) return error.CorruptCarrier;
+        return .{ .carrier_root = fetched.root, .report = report };
+    }
+
+    pub fn inspectProjection(
+        self: Repository,
+        vcs_adapter: adapter.Adapter,
+        expected: edge.ObjectId,
+        kind: []const u8,
+        evidence_media_type: []const u8,
+        evidence: []const u8,
+    ) !ProjectionState {
+        const observed = self.forge.readRef(projection_root_ref);
+        if (observed != null and edge.ObjectId.eql(observed.?, expected)) return .clean;
+        const expected_bytes = self.forge.getObject(expected) orelse return error.MissingCarrier;
+        const observed_id = observed orelse return error.ProjectionChanged;
+        const observed_bytes = self.forge.getObject(observed_id) orelse return error.ProjectionChanged;
+        const inspection = try vcs_adapter.inspectForeign(.{
+            .kind = kind,
+            .base_projection = expected_bytes,
+            .observed_projection = observed_bytes,
+            .evidence_media_type = evidence_media_type,
+            .evidence = evidence,
+        });
+        return switch (inspection) {
+            .importable => |value| .{ .importable = .{ .strategy = value.strategy } },
+            .requires_resolution => |value| .{ .requires_resolution = .{ .reason = value.reason } },
+            .refused => |value| .{ .refused = .{ .reason = value.reason } },
+        };
+    }
+
+    pub fn requireCleanProjection(
+        self: Repository,
+        vcs_adapter: adapter.Adapter,
+        expected: edge.ObjectId,
+        kind: []const u8,
+        evidence_media_type: []const u8,
+        evidence: []const u8,
+    ) !void {
+        const state = try self.inspectProjection(vcs_adapter, expected, kind, evidence_media_type, evidence);
+        return switch (state) {
+            .clean => {},
+            .importable => error.ProjectionChanged,
+            .requires_resolution => error.RequiresForeignResolution,
+            .refused => error.RefusedForeignProjection,
+        };
+    }
+
+    const PlanData = struct {
+        revision: Revision,
+        objects: [2]edge.Object,
+        projection_updates: [1]edge.RefUpdate,
+        commit_updates: [1]edge.RefUpdate,
+
+        fn publicationPlan(self: *const PlanData, transaction: edge.TransactionId) edge.PublicationPlan {
+            return .{
+                .id = transaction,
+                .native_root = self.revision.carrier_object,
+                .objects = &self.objects,
+                .projection_updates = &self.projection_updates,
+                .commit_updates = &self.commit_updates,
+            };
+        }
+    };
+
+    fn makePlan(self: Repository, publication: Publication) !PlanData {
+        carrier.verifyEncoded(publication.carrier_root, publication.carrier_bytes, self.limits) catch |err| switch (err) {
+            error.RootMismatch => return error.CarrierRootMismatch,
+            else => return error.CorruptCarrier,
+        };
+        const capabilities = self.forge.discoverCapabilities();
+        const algorithm = selectHash(capabilities) orelse return error.UnsupportedHashAlgorithm;
+        const carrier_id = objectId(algorithm, publication.carrier_bytes);
+        const projection_id = objectId(algorithm, publication.projection_bytes);
+        return PlanData{
+            .revision = .{
+                .carrier_object = carrier_id,
+                .carrier_root = publication.carrier_root,
+                .projection_object = projection_id,
+            },
+            .objects = .{
+                .{ .id = carrier_id, .bytes = publication.carrier_bytes },
+                .{ .id = projection_id, .bytes = publication.projection_bytes },
+            },
+            .projection_updates = .{.{
+                .ref = projection_root_ref,
+                .expected = publication.expected_projection,
+                .desired = projection_id,
+            }},
+            .commit_updates = .{.{
+                .ref = native_root_ref,
+                .expected = publication.expected_carrier,
+                .desired = carrier_id,
+            }},
+        };
+    }
+};
+
+const RestoreSource = struct {
+    objects: []const carrier.NativeObject,
+    decoder: NativeObjectDecoder,
+
+    fn get(context: *anyopaque, id: adapter.NativeId) !?adapter.NativeObject {
+        const self: *RestoreSource = @ptrCast(@alignCast(context));
+        for (self.objects) |object| {
+            const decoded = try self.decoder.decode(object);
+            if (decoded.id.eql(id)) return decoded;
+        }
+        return null;
+    }
+};
+
+fn selectHash(capabilities: edge.ProtocolCapabilities) ?edge.HashAlgorithm {
+    if (capabilities.supportsHash(.sha2_256)) return .sha2_256;
+    if (capabilities.supportsHash(.blake3_256)) return .blake3_256;
+    if (capabilities.supportsHash(.sha2_512)) return .sha2_512;
+    return null;
+}
+
+fn objectId(algorithm: edge.HashAlgorithm, bytes: []const u8) edge.ObjectId {
+    var digest: [64]u8 = @splat(0);
+    const digest_len: u8 = switch (algorithm) {
+        .sha2_256 => blk: {
+            std.crypto.hash.sha2.Sha256.hash(bytes, digest[0..32], .{});
+            break :blk 32;
+        },
+        .blake3_256 => blk: {
+            std.crypto.hash.Blake3.hash(bytes, digest[0..32], .{});
+            break :blk 32;
+        },
+        .sha2_512 => blk: {
+            std.crypto.hash.sha2.Sha512.hash(bytes, &digest, .{});
+            break :blk 64;
+        },
+    };
+    return .{ .algorithm = algorithm, .digest = digest, .digest_len = digest_len };
+}
+
+fn testCapabilities() edge.ProtocolCapabilities {
+    return .{
+        .compare_and_swap_refs = true,
+        .atomic_ref_updates = true,
+        .ref_deletion = true,
+        .max_object_bytes = null,
+        .max_updates_per_transaction = null,
+        .hash_algorithms = &.{.sha2_256},
+    };
+}
+
+fn testCarrier(allocator: std.mem.Allocator, prior: ?carrier.ContentId) !carrier.EncodedManifest {
+    const objects = &[_]carrier.NativeObject{
+        carrier.NativeObject.create("state", "application/vnd.example.state", "native\x00bytes\xff"),
+    };
+    return carrier.encode(allocator, .{
+        .vcs = "example-vcs",
+        .repository_id = "repository",
+        .chunk_size = 1024,
+        .prior_root = prior,
+        .objects = objects,
+        .refs = &.{.{ .name = "main", .target_native_id = "state" }},
+        .projection_mappings = &.{.{ .native_id = "state", .projected_id = "tree" }},
+    }, .{});
+}
+
+fn testPublication(encoded: carrier.EncodedManifest, projection: []const u8, byte: u8) Publication {
+    return .{
+        .transaction = @splat(byte),
+        .carrier_bytes = encoded.bytes,
+        .carrier_root = encoded.root,
+        .projection_bytes = projection,
+        .expected_carrier = null,
+        .expected_projection = null,
+    };
+}
+
+test "publication commits exact carrier after disposable projection" {
+    const allocator = std.testing.allocator;
+    const encoded = try testCarrier(allocator, null);
+    defer encoded.deinit(allocator);
+    var memory = edge.InMemoryForgeEdge.init(allocator, testCapabilities());
+    defer memory.deinit();
+    const repository = Repository{ .forge = memory.edge() };
+    const result = try repository.publish(testPublication(encoded, "projected tree", 1));
+    try std.testing.expectEqual(edge.PublicationPhase.commit, memory.transactionPhase(@splat(1)).?);
+    try std.testing.expect(edge.ObjectId.eql(result.revision.carrier_object, memory.readRef(native_root_ref).?));
+    try std.testing.expect(edge.ObjectId.eql(result.revision.projection_object, memory.readRef(projection_root_ref).?));
+    const fetched = try repository.fetchExact(encoded.root);
+    try std.testing.expectEqualSlices(u8, encoded.bytes, fetched.encoded);
+    var decoded = try repository.decodeFetched(allocator, fetched);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, "native\x00bytes\xff", decoded.manifest.objects[0].bytes);
+}
+
+test "carrier verification refuses corruption and mismatched declared roots" {
+    const allocator = std.testing.allocator;
+    const encoded = try testCarrier(allocator, null);
+    defer encoded.deinit(allocator);
+    var memory = edge.InMemoryForgeEdge.init(allocator, testCapabilities());
+    defer memory.deinit();
+    const repository = Repository{ .forge = memory.edge() };
+    var wrong = encoded.root;
+    wrong.bytes[0] ^= 1;
+    var publication = testPublication(encoded, "projection", 2);
+    publication.carrier_root = wrong;
+    try std.testing.expectError(error.CarrierRootMismatch, repository.publish(publication));
+    const corrupt = try allocator.dupe(u8, encoded.bytes);
+    defer allocator.free(corrupt);
+    corrupt[0] = 'X';
+    publication.carrier_bytes = corrupt;
+    publication.carrier_root = carrier.computeRoot(corrupt);
+    try std.testing.expectError(error.CorruptCarrier, repository.publish(publication));
+}
+
+test "recovery resumes prepared and projected transactions idempotently" {
+    const allocator = std.testing.allocator;
+    const encoded = try testCarrier(allocator, null);
+    defer encoded.deinit(allocator);
+    var memory = edge.InMemoryForgeEdge.init(allocator, testCapabilities());
+    defer memory.deinit();
+    const repository = Repository{ .forge = memory.edge() };
+    const publication = testPublication(encoded, "projection", 3);
+    const prepared = try repository.makePlan(publication);
+    try repository.forge.prepare(prepared.publicationPlan(publication.transaction));
+    const resumed = try repository.recover(publication);
+    try std.testing.expect(resumed == .published);
+    const completed = try repository.recover(publication);
+    try std.testing.expect(completed == .already_complete);
+    try std.testing.expectEqual(edge.PublicationPhase.commit, repository.forge.transactionPhase(publication.transaction).?);
+}
+
+test "foreign projection changes are classified and refused explicitly" {
+    const allocator = std.testing.allocator;
+    const encoded = try testCarrier(allocator, null);
+    defer encoded.deinit(allocator);
+    var memory = edge.InMemoryForgeEdge.init(allocator, testCapabilities());
+    defer memory.deinit();
+    const repository = Repository{ .forge = memory.edge() };
+    const published = try repository.publish(testPublication(encoded, "base projection", 4));
+    const changed_id = objectId(.sha2_256, "foreign projection");
+    try repository.forge.putObject(.{ .id = changed_id, .bytes = "foreign projection" });
+    _ = try repository.forge.applyRefUpdates(&.{.{
+        .ref = projection_root_ref,
+        .expected = published.revision.projection_object,
+        .desired = changed_id,
+    }}, .require_atomic);
+    var implementation = adapter.AdversarialAdapter{};
+    const vcs_adapter = implementation.adapter();
+    const importable = try repository.inspectProjection(vcs_adapter, published.revision.projection_object, "fast-forward-tree", "application/octet-stream", "evidence");
+    try std.testing.expect(importable == .importable);
+    try std.testing.expectError(error.ProjectionChanged, repository.requireCleanProjection(vcs_adapter, published.revision.projection_object, "fast-forward-tree", "application/octet-stream", "evidence"));
+    try std.testing.expectError(error.RequiresForeignResolution, repository.requireCleanProjection(vcs_adapter, published.revision.projection_object, "conflicted-tree", "application/octet-stream", "evidence"));
+    try std.testing.expectError(error.RefusedForeignProjection, repository.requireCleanProjection(vcs_adapter, published.revision.projection_object, "identity-rewrite", "application/octet-stream", "evidence"));
+}
+
+test "compare and swap refuses concurrent carrier publication" {
+    const allocator = std.testing.allocator;
+    const first = try testCarrier(allocator, null);
+    defer first.deinit(allocator);
+    const second = try testCarrier(allocator, first.root);
+    defer second.deinit(allocator);
+    var memory = edge.InMemoryForgeEdge.init(allocator, testCapabilities());
+    defer memory.deinit();
+    const repository = Repository{ .forge = memory.edge() };
+    _ = try repository.publish(testPublication(first, "first", 5));
+    try std.testing.expectError(error.RefConflict, repository.publish(testPublication(second, "second", 6)));
+    const fetched = try repository.fetchExact(first.root);
+    try std.testing.expectEqualSlices(u8, first.bytes, fetched.encoded);
+}
+
+test "restore delegates opaque carrier objects to the vcs codec and adapter" {
+    const allocator = std.testing.allocator;
+    const fixture_objects = adapter.AdversarialAdapter.fixtureObjects();
+    var native_objects: [4]carrier.NativeObject = undefined;
+    for (fixture_objects, 0..) |object, index| {
+        native_objects[index] = carrier.NativeObject.create(object.id.bytes, object.kind, object.bytes);
+    }
+    const encoded = try carrier.encode(allocator, .{
+        .vcs = "adversarial-fixture",
+        .repository_id = "restore",
+        .chunk_size = 1024,
+        .objects = &native_objects,
+        .refs = &.{.{ .name = "repository", .target_native_id = native_objects[0].native_id }},
+        .projection_mappings = &.{},
+    }, .{});
+    defer encoded.deinit(allocator);
+    var memory = edge.InMemoryForgeEdge.init(allocator, testCapabilities());
+    defer memory.deinit();
+    const repository = Repository{ .forge = memory.edge() };
+    _ = try repository.publish(testPublication(encoded, "restore projection", 7));
+    const Decoder = struct {
+        fn decode(context: *anyopaque, object: carrier.NativeObject) !adapter.NativeObject {
+            _ = context;
+            for (adapter.AdversarialAdapter.fixtureObjects()) |fixture| {
+                if (std.mem.eql(u8, fixture.id.bytes, object.native_id)) {
+                    if (!std.mem.eql(u8, fixture.kind, object.object_type)) return error.CorruptObject;
+                    return .{
+                        .id = fixture.id,
+                        .kind = object.object_type,
+                        .bytes = object.bytes,
+                        .dependencies = fixture.dependencies,
+                    };
+                }
+            }
+            return error.UnknownObject;
+        }
+    };
+    var decoder_context: u8 = 0;
+    var implementation = adapter.AdversarialAdapter{};
+    const restored = try repository.restore(
+        allocator,
+        implementation.adapter(),
+        adapter.AdversarialAdapter.fixtureSnapshot(),
+        encoded.root,
+        .{ .context = &decoder_context, .decodeFn = Decoder.decode },
+    );
+    try std.testing.expect(implementation.restored);
+    try std.testing.expect(restored.carrier_root.eql(encoded.root));
+    try std.testing.expectEqual(adapter.PreservationTier.byte_lossless, restored.report.verified_tier);
+}
+   ¤  ~      src/sdt_adapter.zigconst std = @import("std");
+const contract = @import("adapter.zig");
+
+pub const EntryKind = enum(u8) {
+    directory = 1,
+    file = 2,
+    symlink = 3,
+};
+
+pub const Entry = struct {
+    kind: EntryKind,
+    path: []u8,
+    mode: u32,
+    data: []u8,
+
+    fn deinit(self: Entry, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+        allocator.free(self.data);
+    }
+};
+
+pub const Archive = struct {
+    root_mode: u32,
+    entries: []Entry,
+    owns_content: bool = true,
+
+    pub fn deinit(self: Archive, allocator: std.mem.Allocator) void {
+        if (self.owns_content) for (self.entries) |entry| entry.deinit(allocator);
+        allocator.free(self.entries);
+    }
+};
+
+pub const SuperdetermineAdapter = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    repository_path: []const u8,
+    restore_path: []const u8,
+    archive_bytes: ?[]u8 = null,
+    digest: [32]u8 = undefined,
+    root: [1]contract.NativeRoot = undefined,
+    native_ref: [1]contract.NativeRef = undefined,
+
+    const capabilities = [_]contract.Capability{
+        .{ .name = "opaque-native-repository", .support = .required },
+        .{ .name = "filesystem-executable-bit", .support = .required },
+        .{ .name = "filesystem-symbolic-link", .support = .required },
+        .{ .name = "foreign-operation-import", .support = .unsupported },
+        .{ .name = "commit-dag", .support = .unsupported },
+    };
+    const authoritative_kinds = [_][]const u8{"superdetermine-repository-archive"};
+    const exclusions = [_]contract.ClosureExclusion{
+        .{ .namespace = "filesystem.timestamps", .reason = "not authoritative to Superdetermine repository semantics", .affects_semantics = false },
+        .{ .namespace = "filesystem.ownership", .reason = "host-local identity metadata", .affects_semantics = false },
+        .{ .namespace = "filesystem.extended-attributes", .reason = "not authoritative to Superdetermine repository semantics", .affects_semantics = false },
+        .{ .namespace = "worktree.ignored", .reason = "ignored and unindexed worktree paths are non-authoritative", .affects_semantics = false },
+        .{ .namespace = ".sdt.gitmirror", .reason = "legacy Git interoperability cache is non-authoritative", .affects_semantics = false },
+        .{ .namespace = ".sdt.apricot-fetch", .reason = "transient Apricot fetch directories are non-authoritative", .affects_semantics = false },
+    };
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, repository_path: []const u8, restore_path: []const u8) SuperdetermineAdapter {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .repository_path = repository_path,
+            .restore_path = restore_path,
+        };
+    }
+
+    pub fn deinit(self: *SuperdetermineAdapter) void {
+        if (self.archive_bytes) |bytes| self.allocator.free(bytes);
+    }
+
+    pub fn adapter(self: *SuperdetermineAdapter) contract.Adapter {
+        return .{ .context = self, .vtable = &vtable };
+    }
+
+    fn cast(context: *anyopaque) *SuperdetermineAdapter {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn snapshot(context: *anyopaque) !contract.Snapshot {
+        const self = cast(context);
+        if (self.archive_bytes) |bytes| self.allocator.free(bytes);
+        self.archive_bytes = try captureRepository(self.allocator, self.io, self.repository_path);
+        std.crypto.hash.sha2.Sha256.hash(self.archive_bytes.?, &self.digest, .{});
+        const id = contract.NativeId{ .scheme = "apricot-sdt-archive-sha256-v1", .bytes = &self.digest };
+        self.root[0] = .{ .role = "repository", .id = id };
+        self.native_ref[0] = .{ .namespace = "repository", .name = "exact", .target = id, .mutable = true };
+        return .{
+            .vcs = "superdetermine",
+            .format_version = "filesystem-archive-v1",
+            .roots = &self.root,
+            .refs = &self.native_ref,
+            .capabilities = &capabilities,
+            .closure = .{
+                .tier = .byte_lossless,
+                .authoritative_kinds = &authoritative_kinds,
+                .exclusions = &exclusions,
+            },
+        };
+    }
+
+    fn enumerate(context: *anyopaque, roots: []const contract.NativeRoot, sink: contract.ObjectSink) !void {
+        const self = cast(context);
+        const bytes = self.archive_bytes orelse return error.SnapshotRequired;
+        if (roots.len != 1 or !roots[0].id.eql(self.root[0].id)) return error.UnknownRoot;
+        try sink.emit(.{
+            .id = self.root[0].id,
+            .kind = "superdetermine-repository-archive",
+            .bytes = bytes,
+        });
+    }
+
+    fn restore(context: *anyopaque, snapshot_value: contract.Snapshot, source: contract.ObjectSource) !contract.RestoreReport {
+        const self = cast(context);
+        if (snapshot_value.roots.len != 1) return error.InvalidSnapshot;
+        const object = try source.get(snapshot_value.roots[0].id) orelse return error.MissingObject;
+        if (!std.mem.eql(u8, object.kind, "superdetermine-repository-archive")) return error.InvalidObjectKind;
+        var actual: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(object.bytes, &actual, .{});
+        if (!std.mem.eql(u8, &actual, snapshot_value.roots[0].id.bytes)) return error.CorruptObject;
+        try restoreRepository(self.allocator, self.io, self.restore_path, object.bytes);
+        self.digest = actual;
+        self.root[0] = .{ .role = "repository", .id = .{ .scheme = "apricot-sdt-archive-sha256-v1", .bytes = &self.digest } };
+        return .{ .roots = &self.root, .verified_tier = .byte_lossless };
+    }
+
+    fn project(context: *anyopaque, snapshot_value: contract.Snapshot, sink: contract.ProjectionSink) !void {
+        const self = cast(context);
+        const bytes = self.archive_bytes orelse return error.SnapshotRequired;
+        if (snapshot_value.roots.len != 1 or !snapshot_value.roots[0].id.eql(self.root[0].id)) return error.InvalidSnapshot;
+        var archive = try decodeArchive(self.allocator, bytes);
+        defer archive.deinit(self.allocator);
+        try sink.emitResource(.{ .id = ".", .kind = "tree", .media_type = "application/vnd.apricot.tree", .payload = "" });
+        for (archive.entries) |entry| switch (entry.kind) {
+            .file => if (!isVcsMetadataPath(entry.path)) {
+                try sink.emitResource(.{ .id = entry.path, .kind = "file", .media_type = "application/octet-stream", .payload = entry.data, .executable = entry.mode & 0o111 != 0 });
+                try sink.emitRelation(.{ .kind = "contains", .source = ".", .target = entry.path });
+            },
+            .symlink => if (!isVcsMetadataPath(entry.path)) {
+                try sink.emitResource(.{ .id = entry.path, .kind = "symlink", .media_type = "application/vnd.apricot.symlink", .payload = entry.data });
+                try sink.emitRelation(.{ .kind = "contains", .source = ".", .target = entry.path });
+            },
+            .directory => {},
+        };
+        try sink.emitEntryPoint(.{ .namespace = "heads", .name = "main", .resource = "." });
+    }
+
+    fn inspectForeign(context: *anyopaque, operation: contract.ForeignOperation) !contract.ForeignInspection {
+        _ = cast(context);
+        _ = operation;
+        return .{ .refused = .{ .reason = "foreign projection changes require an explicit Superdetermine import policy" } };
+    }
+
+    fn importForeign(context: *anyopaque, operation: contract.ForeignOperation, source: contract.ObjectSource) !contract.ForeignOutcome {
+        _ = source;
+        const result = try inspectForeign(context, operation);
+        return .{ .refused = .{ .reason = result.refused.reason } };
+    }
+
+    const vtable = contract.Adapter.VTable{
+        .snapshot = snapshot,
+        .enumerate = enumerate,
+        .restore = restore,
+        .project = project,
+        .inspectForeign = inspectForeign,
+        .importForeign = importForeign,
+    };
+};
+
+pub fn captureRepository(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8) ![]u8 {
+    for (0..8) |_| {
+        const first = try collectRepository(allocator, io, absolute_path);
+        defer first.deinit(allocator);
+        const stable = blk: {
+            const second = try collectRepository(allocator, io, absolute_path);
+            defer second.deinit(allocator);
+            break :blk archiveEql(first, second);
+        };
+        if (stable) return encodeArchive(allocator, first);
+    }
+    return error.RepositoryMutatedDuringCapture;
+}
+
+fn archiveEql(left: Archive, right: Archive) bool {
+    if (left.root_mode != right.root_mode or left.entries.len != right.entries.len) return false;
+    for (left.entries, right.entries) |a, b| {
+        if (a.kind != b.kind or a.mode != b.mode or !std.mem.eql(u8, a.path, b.path) or !std.mem.eql(u8, a.data, b.data)) return false;
+    }
+    return true;
+}
+
+fn collectRepository(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8) !Archive {
+    var directory = try std.Io.Dir.openDirAbsolute(io, absolute_path, .{ .iterate = true });
+    defer directory.close(io);
+    const root_stat = try directory.statFile(io, ".", .{});
+    var entries: std.ArrayList(Entry) = .empty;
+    errdefer {
+        for (entries.items) |entry| entry.deinit(allocator);
+        entries.deinit(allocator);
+    }
+    try appendPath(allocator, io, directory, ".sdt", &entries);
+    var metadata = try directory.openDir(io, ".sdt", .{ .iterate = true });
+    defer metadata.close(io);
+    var walker = try metadata.walkSelectively(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |walked| {
+        if (walked.kind == .directory) {
+            if (isExcludedMetadataTree(walked.path)) continue;
+            try walker.enter(io, walked);
+        }
+        const path = try std.fmt.allocPrint(allocator, ".sdt/{s}", .{walked.path});
+        defer allocator.free(path);
+        try appendPath(allocator, io, directory, path, &entries);
+    }
+    const index_bytes = blk: {
+        for (entries.items) |entry| {
+            if (std.mem.eql(u8, entry.path, ".sdt/index") and entry.kind == .file) break :blk entry.data;
+        }
+        return error.MissingSuperdetermineIndex;
+    };
+    var lines = std.mem.splitScalar(u8, index_bytes, '\n');
+    while (lines.next()) |line| {
+        const path = parseIndexPath(line) orelse continue;
+        if (!validRelativePath(path) or isVcsMetadataPath(path)) return error.InvalidIndexPath;
+        appendIndexedPath(allocator, io, directory, path, &entries) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+    std.mem.sort(Entry, entries.items, {}, lessThanEntry);
+    return .{
+        .root_mode = @intCast(root_stat.permissions.toMode() & 0o7777),
+        .entries = try entries.toOwnedSlice(allocator),
+    };
+}
+
+fn encodeArchive(allocator: std.mem.Allocator, archive: Archive) ![]u8 {
+    var size: usize = 20;
+    for (archive.entries) |entry| {
+        size = std.math.add(usize, size, 17) catch return error.ArchiveLimitExceeded;
+        size = std.math.add(usize, size, entry.path.len) catch return error.ArchiveLimitExceeded;
+        size = std.math.add(usize, size, entry.data.len) catch return error.ArchiveLimitExceeded;
+    }
+    var output = try std.ArrayList(u8).initCapacity(allocator, size);
+    errdefer output.deinit(allocator);
+    try output.appendSlice(allocator, "APCTSDT1");
+    try appendInt(&output, allocator, u32, archive.root_mode);
+    try appendInt(&output, allocator, u64, archive.entries.len);
+    for (archive.entries) |entry| {
+        try output.append(allocator, @backingInt(entry.kind));
+        try appendInt(&output, allocator, u32, @intCast(entry.path.len));
+        try appendInt(&output, allocator, u32, entry.mode);
+        try appendInt(&output, allocator, u64, entry.data.len);
+        try output.appendSlice(allocator, entry.path);
+        try output.appendSlice(allocator, entry.data);
+    }
+    return output.toOwnedSlice(allocator);
+}
+
+fn appendIndexedPath(allocator: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, path: []const u8, entries: *std.ArrayList(Entry)) !void {
+    var parent = std.fs.path.dirname(path) orelse "";
+    var parents: std.ArrayList([]const u8) = .empty;
+    defer parents.deinit(allocator);
+    while (parent.len > 0) {
+        try parents.append(allocator, parent);
+        parent = std.fs.path.dirname(parent) orelse break;
+    }
+    var index = parents.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (!containsEntry(entries.items, parents.items[index])) try appendPath(allocator, io, directory, parents.items[index], entries);
+    }
+    try appendPath(allocator, io, directory, path, entries);
+}
+
+fn appendPath(allocator: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, path_value: []const u8, entries: *std.ArrayList(Entry)) !void {
+    const stat = try directory.statFile(io, path_value, .{ .follow_symlinks = false });
+    const kind: EntryKind = switch (stat.kind) {
+        .directory => .directory,
+        .file => .file,
+        .sym_link => .symlink,
+        else => return error.UnsupportedFilesystemEntry,
+    };
+    const path = try allocator.dupe(u8, path_value);
+    errdefer allocator.free(path);
+    const data = switch (kind) {
+        .directory => try allocator.alloc(u8, 0),
+        .file => try directory.readFileAlloc(io, path_value, allocator, .unlimited),
+        .symlink => blk: {
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const len = try directory.readLink(io, path_value, &buffer);
+            break :blk try allocator.dupe(u8, buffer[0..len]);
+        },
+    };
+    errdefer allocator.free(data);
+    try entries.append(allocator, .{
+        .kind = kind,
+        .path = path,
+        .mode = @intCast(stat.permissions.toMode() & 0o7777),
+        .data = data,
+    });
+}
+
+fn parseIndexPath(line: []const u8) ?[]const u8 {
+    var cursor: usize = 0;
+    for (0..4) |_| {
+        const separator = std.mem.indexOfScalarPos(u8, line, cursor, ' ') orelse return null;
+        if (separator == cursor) return null;
+        cursor = separator + 1;
+    }
+    if (cursor >= line.len) return null;
+    return line[cursor..];
+}
+
+fn containsEntry(entries: []const Entry, path: []const u8) bool {
+    for (entries) |entry| if (std.mem.eql(u8, entry.path, path)) return true;
+    return false;
+}
+
+pub fn decodeArchive(allocator: std.mem.Allocator, bytes: []const u8) !Archive {
+    return decodeArchiveFields(allocator, bytes, true);
+}
+
+pub fn decodeBorrowedArchive(allocator: std.mem.Allocator, bytes: []u8) !Archive {
+    return decodeArchiveFields(allocator, bytes, false);
+}
+
+fn decodeArchiveFields(allocator: std.mem.Allocator, bytes: []const u8, comptime copy: bool) !Archive {
+    var cursor: usize = 0;
+    if (bytes.len < 20 or !std.mem.eql(u8, bytes[0..8], "APCTSDT1")) return error.InvalidArchive;
+    cursor = 8;
+    const root_mode = try readInt(bytes, &cursor, u32);
+    const count = try readInt(bytes, &cursor, u64);
+    if (count > 1_000_000) return error.ArchiveLimitExceeded;
+    var entries: std.ArrayList(Entry) = .empty;
+    errdefer {
+        if (copy) for (entries.items) |entry| entry.deinit(allocator);
+        entries.deinit(allocator);
+    }
+    for (0..@intCast(count)) |_| {
+        if (cursor >= bytes.len) return error.InvalidArchive;
+        const kind: EntryKind = switch (bytes[cursor]) {
+            1 => .directory,
+            2 => .file,
+            3 => .symlink,
+            else => return error.InvalidArchive,
+        };
+        cursor += 1;
+        const path_len = try readInt(bytes, &cursor, u32);
+        const mode = try readInt(bytes, &cursor, u32);
+        const data_len = try readInt(bytes, &cursor, u64);
+        const raw_path = try takeBytes(bytes, &cursor, path_len);
+        const path = if (copy) try allocator.dupe(u8, raw_path) else @constCast(raw_path);
+        errdefer if (copy) allocator.free(path);
+        const raw_data = try takeBytes(bytes, &cursor, data_len);
+        const data = if (copy) try allocator.dupe(u8, raw_data) else @constCast(raw_data);
+        errdefer if (copy) allocator.free(data);
+        if (!validRelativePath(path)) return error.InvalidArchivePath;
+        if (entries.items.len > 0 and std.mem.order(u8, entries.items[entries.items.len - 1].path, path) != .lt) return error.NonCanonicalArchive;
+        try entries.append(allocator, .{ .kind = kind, .path = path, .mode = mode, .data = data });
+    }
+    if (cursor != bytes.len) return error.TrailingArchiveData;
+    for (entries.items) |entry| {
+        if (entry.kind != .symlink) continue;
+        for (entries.items) |other| {
+            if (other.path.len > entry.path.len and std.mem.startsWith(u8, other.path, entry.path) and other.path[entry.path.len] == std.fs.path.sep) return error.ArchivePathTraversesSymlink;
+        }
+    }
+    return .{ .root_mode = root_mode, .entries = try entries.toOwnedSlice(allocator), .owns_content = copy };
+}
+
+pub fn restoreRepository(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8, bytes: []const u8) !void {
+    var archive = try decodeArchiveFields(allocator, bytes, false);
+    defer archive.deinit(allocator);
+    std.Io.Dir.cwd().createDirPath(io, absolute_path) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    var directory = try std.Io.Dir.openDirAbsolute(io, absolute_path, .{ .iterate = true });
+    defer directory.close(io);
+    var existing = directory.iterate();
+    if (try existing.next(io) != null) return error.RestoreTargetNotEmpty;
+    for (archive.entries) |entry| if (entry.kind == .directory) try directory.createDirPath(io, entry.path);
+    for (archive.entries) |entry| switch (entry.kind) {
+        .directory => {},
+        .file => {
+            if (std.fs.path.dirname(entry.path)) |parent| try directory.createDirPath(io, parent);
+            try directory.writeFile(io, .{ .sub_path = entry.path, .data = entry.data });
+            var file = try directory.openFile(io, entry.path, .{ .mode = .read_write });
+            defer file.close(io);
+            try file.setPermissions(io, .fromMode(@intCast(entry.mode)));
+        },
+        .symlink => {
+            if (std.fs.path.dirname(entry.path)) |parent| try directory.createDirPath(io, parent);
+            try directory.symLink(io, entry.data, entry.path, .{});
+        },
+    };
+    var index = archive.entries.len;
+    while (index > 0) {
+        index -= 1;
+        const entry = archive.entries[index];
+        if (entry.kind == .directory) {
+            var child = try directory.openDir(io, entry.path, .{});
+            defer child.close(io);
+            try child.setPermissions(io, .fromMode(@intCast(entry.mode)));
+        }
+    }
+    try directory.setPermissions(io, .fromMode(@intCast(archive.root_mode)));
+}
+
+fn lessThanEntry(_: void, left: Entry, right: Entry) bool {
+    return std.mem.order(u8, left.path, right.path) == .lt;
+}
+
+fn appendInt(list: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime T: type, value: T) !void {
+    var buffer: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &buffer, value, .little);
+    try list.appendSlice(allocator, &buffer);
+}
+
+fn readInt(bytes: []const u8, cursor: *usize, comptime T: type) !T {
+    if (cursor.* > bytes.len or bytes.len - cursor.* < @sizeOf(T)) return error.InvalidArchive;
+    const result = std.mem.readInt(T, bytes[cursor.*..][0..@sizeOf(T)], .little);
+    cursor.* += @sizeOf(T);
+    return result;
+}
+
+fn takeBytes(bytes: []const u8, cursor: *usize, length: anytype) ![]const u8 {
+    const len = std.math.cast(usize, length) orelse return error.ArchiveLimitExceeded;
+    if (cursor.* > bytes.len or bytes.len - cursor.* < len) return error.InvalidArchive;
+    const result = bytes[cursor.* .. cursor.* + len];
+    cursor.* += len;
+    return result;
+}
+
+fn validRelativePath(path: []const u8) bool {
+    if (path.len == 0 or std.fs.path.isAbsolute(path)) return false;
+    var components = std.mem.splitScalar(u8, path, std.fs.path.sep);
+    while (components.next()) |component| {
+        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
+    }
+    return true;
+}
+
+fn isVcsMetadataPath(path: []const u8) bool {
+    return std.mem.eql(u8, path, ".sdt") or
+        std.mem.startsWith(u8, path, ".sdt/") or
+        std.mem.eql(u8, path, ".git") or
+        std.mem.startsWith(u8, path, ".git/");
+}
+
+fn isExcludedMetadataTree(path: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, path, std.fs.path.sep) != null) return false;
+    return std.mem.eql(u8, path, "gitmirror") or std.mem.startsWith(u8, path, "apricot-fetch-");
+}
+
+test "Superdetermine repository archive preserves bytes modes directories and symlinks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var source = std.testing.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    try source.dir.createDirPath(io, ".sdt/objects/aa");
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/config", .data = "branch=main\n\x00native" });
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/objects/aa/id", .data = "\x00\xffobject" });
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/index", .data = "0 0 0 00 run\n0 0 0 00 current\n" });
+    try source.dir.writeFile(io, .{ .sub_path = "run", .data = "#!/bin/sh\n" });
+    var executable = try source.dir.openFile(io, "run", .{ .mode = .read_write });
+    try executable.setPermissions(io, .fromMode(0o751));
+    executable.close(io);
+    try source.dir.symLink(io, "run", "current", .{});
+    const source_path = try source.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(source_path);
+    const archive = try captureRepository(allocator, io, source_path);
+    defer allocator.free(archive);
+    var decoded = try decodeArchive(allocator, archive);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 8), decoded.entries.len);
+    var destination = std.testing.tmpDir(.{ .iterate = true });
+    defer destination.cleanup();
+    const destination_path = try destination.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(destination_path);
+    try restoreRepository(allocator, io, destination_path, archive);
+    const config = try destination.dir.readFileAlloc(io, ".sdt/config", allocator, .unlimited);
+    defer allocator.free(config);
+    try std.testing.expectEqualSlices(u8, "branch=main\n\x00native", config);
+    const object = try destination.dir.readFileAlloc(io, ".sdt/objects/aa/id", allocator, .unlimited);
+    defer allocator.free(object);
+    try std.testing.expectEqualSlices(u8, "\x00\xffobject", object);
+    const run_stat = try destination.dir.statFile(io, "run", .{});
+    try std.testing.expectEqual(@as(u32, 0o751), @as(u32, @intCast(run_stat.permissions.toMode() & 0o777)));
+    var target: [32]u8 = undefined;
+    const target_len = try destination.dir.readLink(io, "current", &target);
+    try std.testing.expectEqualSlices(u8, "run", target[0..target_len]);
+}
+
+test "Superdetermine adapter enumerates and restores one authoritative native object" {
+    const Collector = struct {
+        object: ?contract.NativeObject = null,
+
+        fn emit(context: *anyopaque, object: contract.NativeObject) !void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.object = object;
+        }
+
+        fn get(context: *anyopaque, id: contract.NativeId) !?contract.NativeObject {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.object) |object| if (object.id.eql(id)) return object;
+            return null;
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var source = std.testing.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    try source.dir.createDirPath(io, ".sdt/objects");
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/oplog", .data = "native-oplog" });
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/index", .data = "0 0 0 00 working\n" });
+    try source.dir.writeFile(io, .{ .sub_path = "working", .data = "unsaved-is-still-native" });
+    const source_path = try source.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(source_path);
+    var destination = std.testing.tmpDir(.{ .iterate = true });
+    defer destination.cleanup();
+    const destination_path = try destination.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(destination_path);
+    var implementation = SuperdetermineAdapter.init(allocator, io, source_path, destination_path);
+    defer implementation.deinit();
+    const adapter = implementation.adapter();
+    const snapshot_value = try adapter.snapshot();
+    try std.testing.expectEqual(contract.PreservationTier.byte_lossless, snapshot_value.closure.tier);
+    var collector = Collector{};
+    try adapter.enumerate(snapshot_value.roots, .{ .context = &collector, .emitFn = Collector.emit });
+    const report = try adapter.restore(snapshot_value, .{ .context = &collector, .getFn = Collector.get });
+    try std.testing.expectEqual(contract.PreservationTier.byte_lossless, report.verified_tier);
+    const working = try destination.dir.readFileAlloc(io, "working", allocator, .unlimited);
+    defer allocator.free(working);
+    try std.testing.expectEqualSlices(u8, "unsaved-is-still-native", working);
+    const oplog = try destination.dir.readFileAlloc(io, ".sdt/oplog", allocator, .unlimited);
+    defer allocator.free(oplog);
+    try std.testing.expectEqualSlices(u8, "native-oplog", oplog);
+}
+
+test "archive decoder rejects traversal and trailing data" {
+    const allocator = std.testing.allocator;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    try bytes.appendSlice(allocator, "APCTSDT1");
+    try appendInt(&bytes, allocator, u32, 0o755);
+    try appendInt(&bytes, allocator, u64, 1);
+    try bytes.append(allocator, @backingInt(EntryKind.file));
+    try appendInt(&bytes, allocator, u32, 3);
+    try appendInt(&bytes, allocator, u32, 0o644);
+    try appendInt(&bytes, allocator, u64, 1);
+    try bytes.appendSlice(allocator, "../x");
+    try std.testing.expectError(error.InvalidArchivePath, decodeArchive(allocator, bytes.items));
+}
+
+test "capture excludes unindexed worktree paths and retains indexed dirty state" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var source = std.testing.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    try source.dir.createDirPath(io, ".sdt/objects");
+    try source.dir.createDirPath(io, "src");
+    try source.dir.createDirPath(io, ".zig-cache/nested");
+    try source.dir.createDirPath(io, "zig-out/bin");
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/index", .data = "0 1 1 aa src/dirty\n0 1 2 bb linked\n" });
+    try source.dir.writeFile(io, .{ .sub_path = "src/dirty", .data = "current-unsaved-bytes" });
+    try source.dir.symLink(io, "src/dirty", "linked", .{});
+    try source.dir.writeFile(io, .{ .sub_path = ".zig-cache/nested/large", .data = "ignored-cache" });
+    try source.dir.writeFile(io, .{ .sub_path = "zig-out/bin/apct", .data = "ignored-output" });
+    try source.dir.writeFile(io, .{ .sub_path = "unindexed", .data = "ignored-worktree" });
+    const source_path = try source.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(source_path);
+    const bytes = try captureRepository(allocator, io, source_path);
+    defer allocator.free(bytes);
+    var archive = try decodeArchive(allocator, bytes);
+    defer archive.deinit(allocator);
+    try std.testing.expect(containsEntry(archive.entries, ".sdt/index"));
+    try std.testing.expect(containsEntry(archive.entries, "src"));
+    try std.testing.expect(containsEntry(archive.entries, "src/dirty"));
+    try std.testing.expect(containsEntry(archive.entries, "linked"));
+    try std.testing.expect(!containsEntry(archive.entries, ".zig-cache"));
+    try std.testing.expect(!containsEntry(archive.entries, "zig-out"));
+    try std.testing.expect(!containsEntry(archive.entries, "unindexed"));
+    for (archive.entries) |entry| {
+        if (std.mem.eql(u8, entry.path, "src/dirty")) try std.testing.expectEqualSlices(u8, "current-unsaved-bytes", entry.data);
+    }
+}
+
+test "native closure excludes Git caches and transient fetches without affecting roundtrip or projection" {
+    const ProjectionCollector = struct {
+        len: usize = 0,
+        saw_root: bool = false,
+        saw_source: bool = false,
+
+        fn resource(context: *anyopaque, value: contract.ProjectionResource) !void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.len += 1;
+            if (std.mem.eql(u8, value.id, ".")) self.saw_root = true;
+            if (std.mem.eql(u8, value.id, "source.zig")) self.saw_source = true;
+            if (isVcsMetadataPath(value.id)) return error.MetadataLeakedIntoProjection;
+        }
+
+        fn relation(context: *anyopaque, value: contract.ProjectionRelation) !void {
+            _ = context;
+            _ = value;
+        }
+
+        fn entry(context: *anyopaque, value: contract.ProjectionEntryPoint) !void {
+            _ = context;
+            _ = value;
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var source = std.testing.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    try source.dir.createDirPath(io, ".sdt/objects/aa");
+    try source.dir.createDirPath(io, ".sdt/gitmirror/.git/objects/pack");
+    try source.dir.createDirPath(io, ".sdt/apricot-fetch-9381/nested");
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/index", .data = "0 1 1 aa source.zig\n" });
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/config", .data = "head=main\n" });
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/objects/aa/native", .data = "\x00\xffauthoritative" });
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/gitmirror/.git/objects/pack/data", .data = "\x00\xfflegacy-git\x00" });
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/apricot-fetch-9381/nested/data", .data = "\xfftransient\x00fetch" });
+    try source.dir.writeFile(io, .{ .sub_path = "source.zig", .data = "pub fn value() u8 { return 7; }\n" });
+    const source_path = try source.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(source_path);
+    var destination = std.testing.tmpDir(.{ .iterate = true });
+    defer destination.cleanup();
+    const destination_path = try destination.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(destination_path);
+    const first = try captureRepository(allocator, io, source_path);
+    defer allocator.free(first);
+    var decoded = try decodeArchive(allocator, first);
+    defer decoded.deinit(allocator);
+    try std.testing.expect(containsEntry(decoded.entries, ".sdt/config"));
+    try std.testing.expect(containsEntry(decoded.entries, ".sdt/objects/aa/native"));
+    try std.testing.expect(containsEntry(decoded.entries, "source.zig"));
+    for (decoded.entries) |entry_value| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry_value.path, ".sdt/gitmirror"));
+        try std.testing.expect(!std.mem.startsWith(u8, entry_value.path, ".sdt/apricot-fetch-"));
+    }
+    try restoreRepository(allocator, io, destination_path, first);
+    const second = try captureRepository(allocator, io, destination_path);
+    defer allocator.free(second);
+    try std.testing.expectEqualSlices(u8, first, second);
+    var implementation = SuperdetermineAdapter.init(allocator, io, source_path, destination_path);
+    defer implementation.deinit();
+    const adapter = implementation.adapter();
+    const snapshot_value = try adapter.snapshot();
+    var projection = ProjectionCollector{};
+    try adapter.project(snapshot_value, .{
+        .context = &projection,
+        .emitResourceFn = ProjectionCollector.resource,
+        .emitRelationFn = ProjectionCollector.relation,
+        .emitEntryPointFn = ProjectionCollector.entry,
+    });
+    try std.testing.expectEqual(@as(usize, 2), projection.len);
+    try std.testing.expect(projection.saw_root);
+    try std.testing.expect(projection.saw_source);
+}
+   ¤  ž      src/sdt_codec.zigconst std = @import("std");
+const carrier = @import("carrier.zig");
+const forge = @import("git_forge.zig");
+const sdt = @import("sdt_adapter.zig");
+
+pub const Captured = struct {
+    archive_bytes: []u8,
+    archive: sdt.Archive,
+    encoded: carrier.EncodedManifest,
+    projection: []forge.ProjectionEntry,
+
+    pub fn deinit(self: *Captured, allocator: std.mem.Allocator) void {
+        allocator.free(self.projection);
+        self.encoded.deinit(allocator);
+        self.archive.deinit(allocator);
+        allocator.free(self.archive_bytes);
+        self.* = undefined;
+    }
+};
+
+pub fn capture(allocator: std.mem.Allocator, io: std.Io, repository_path: []const u8, repository_id: []const u8) !Captured {
+    const archive_bytes = try sdt.captureRepository(allocator, io, repository_path);
+    errdefer allocator.free(archive_bytes);
+    var archive = try sdt.decodeBorrowedArchive(allocator, archive_bytes);
+    errdefer archive.deinit(allocator);
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(archive_bytes, &digest, .{});
+    var native_id_buffer: [64]u8 = undefined;
+    const native_id = std.fmt.bufPrint(&native_id_buffer, "{x}", .{digest}) catch unreachable;
+    const objects = [_]carrier.NativeObject{
+        carrier.NativeObject.create(native_id, "application/vnd.apricot.superdetermine-archive-v1", archive_bytes),
+    };
+    const refs = [_]carrier.NativeRef{
+        .{ .name = "repository/exact", .target_native_id = native_id },
+    };
+    const manifest = carrier.Manifest{
+        .vcs = "superdetermine",
+        .repository_id = repository_id,
+        .chunk_size = 4 * 1024 * 1024,
+        .objects = &objects,
+        .refs = &refs,
+        .projection_mappings = &.{},
+    };
+    const encoded = try carrier.encode(allocator, manifest, .{});
+    errdefer encoded.deinit(allocator);
+
+    var projection: std.ArrayList(forge.ProjectionEntry) = .empty;
+    errdefer projection.deinit(allocator);
+    for (archive.entries) |entry| switch (entry.kind) {
+        .directory => {},
+        .file => {
+            if (isNativeMetadata(entry.path)) continue;
+            try projection.append(allocator, .{
+                .path = entry.path,
+                .kind = .file,
+                .executable = entry.mode & 0o111 != 0,
+                .data = entry.data,
+            });
+        },
+        .symlink => {
+            if (isNativeMetadata(entry.path)) continue;
+            try projection.append(allocator, .{
+                .path = entry.path,
+                .kind = .symlink,
+                .data = entry.data,
+            });
+        },
+    };
+    return .{
+        .archive_bytes = archive_bytes,
+        .archive = archive,
+        .encoded = encoded,
+        .projection = try projection.toOwnedSlice(allocator),
+    };
+}
+
+pub fn restore(allocator: std.mem.Allocator, io: std.Io, destination: []const u8, encoded: []const u8, expected_root: carrier.ContentId) !void {
+    try carrier.verifyEncoded(expected_root, encoded, .{});
+    var decoded = try carrier.decode(allocator, encoded, .{});
+    defer decoded.deinit(allocator);
+    if (!std.mem.eql(u8, decoded.manifest.vcs, "superdetermine")) return error.WrongVcs;
+    if (decoded.manifest.objects.len != 1) return error.InvalidSuperdetermineCarrier;
+    const object = decoded.manifest.objects[0];
+    if (!std.mem.eql(u8, object.object_type, "application/vnd.apricot.superdetermine-archive-v1")) return error.InvalidSuperdetermineCarrier;
+    try sdt.restoreRepository(allocator, io, destination, object.bytes);
+}
+
+fn isNativeMetadata(path: []const u8) bool {
+    return std.mem.eql(u8, path, ".sdt") or std.mem.startsWith(u8, path, ".sdt/") or
+        std.mem.eql(u8, path, ".git") or std.mem.startsWith(u8, path, ".git/");
+}
+
+test "sdt codec keeps native metadata only in exact carrier" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var source = std.testing.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    try source.dir.createDirPath(io, ".sdt/objects");
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/index", .data = "1 5 1 hash source\n" });
+    try source.dir.writeFile(io, .{ .sub_path = ".sdt/HEAD", .data = "ref: refs/heads/main\n" });
+    try source.dir.writeFile(io, .{ .sub_path = "source", .data = "hello" });
+    const source_path = try source.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(source_path);
+    var captured = try capture(allocator, io, source_path, "fixture");
+    defer captured.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), captured.projection.len);
+    try std.testing.expectEqualStrings("source", captured.projection[0].path);
+    const payload_address = @intFromPtr(captured.projection[0].data.ptr);
+    const archive_address = @intFromPtr(captured.archive_bytes.ptr);
+    try std.testing.expect(payload_address >= archive_address);
+    try std.testing.expect(payload_address + captured.projection[0].data.len <= archive_address + captured.archive_bytes.len);
+    var destination = std.testing.tmpDir(.{ .iterate = true });
+    defer destination.cleanup();
+    const destination_path = try destination.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(destination_path);
+    try restore(allocator, io, destination_path, captured.encoded.bytes, captured.encoded.root);
+    const head = try destination.dir.readFileAlloc(io, ".sdt/HEAD", allocator, .unlimited);
+    defer allocator.free(head);
+    try std.testing.expectEqualStrings("ref: refs/heads/main\n", head);
+}
+      repository/exact   @dccc1f10a8e2172008eead7a4ac24f9d7d9acddd5f9f0f68bf88f6d0dc458314    
