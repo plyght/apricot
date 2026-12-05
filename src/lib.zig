@@ -23,7 +23,7 @@ pub const pijul_workflow = @import("pijul_workflow.zig");
 pub const repository = @import("repository.zig");
 pub const sdt_adapter = @import("sdt_adapter.zig");
 pub const sdt_codec = @import("sdt_codec.zig");
-pub const version = "0.1.0-dev";
+pub const version = "0.1.0";
 
 test {
     std.testing.refAllDecls(@This());

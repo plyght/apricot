@@ -1,6 +1,6 @@
 .{
     .name = .apricot,
-    .version = "0.1.0-dev",
+    .version = "0.1.0",
     .fingerprint = 0x812f29fc542a8392,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
