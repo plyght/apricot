@@ -22,9 +22,10 @@ pub const Entry = struct {
 pub const Archive = struct {
     root_mode: u32,
     entries: []Entry,
+    owns_content: bool = true,
 
     pub fn deinit(self: Archive, allocator: std.mem.Allocator) void {
-        for (self.entries) |entry| entry.deinit(allocator);
+        if (self.owns_content) for (self.entries) |entry| entry.deinit(allocator);
         allocator.free(self.entries);
     }
 };
@@ -169,24 +170,32 @@ pub const SuperdetermineAdapter = struct {
 
 pub fn captureRepository(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8) ![]u8 {
     for (0..8) |_| {
-        const first = try captureRepositoryOnce(allocator, io, absolute_path);
-        const second = try captureRepositoryOnce(allocator, io, absolute_path);
-        if (std.mem.eql(u8, first, second)) {
-            allocator.free(second);
-            return first;
-        }
-        allocator.free(second);
-        allocator.free(first);
+        const first = try collectRepository(allocator, io, absolute_path);
+        defer first.deinit(allocator);
+        const stable = blk: {
+            const second = try collectRepository(allocator, io, absolute_path);
+            defer second.deinit(allocator);
+            break :blk archiveEql(first, second);
+        };
+        if (stable) return encodeArchive(allocator, first);
     }
     return error.RepositoryMutatedDuringCapture;
 }
 
-fn captureRepositoryOnce(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8) ![]u8 {
+fn archiveEql(left: Archive, right: Archive) bool {
+    if (left.root_mode != right.root_mode or left.entries.len != right.entries.len) return false;
+    for (left.entries, right.entries) |a, b| {
+        if (a.kind != b.kind or a.mode != b.mode or !std.mem.eql(u8, a.path, b.path) or !std.mem.eql(u8, a.data, b.data)) return false;
+    }
+    return true;
+}
+
+fn collectRepository(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8) !Archive {
     var directory = try std.Io.Dir.openDirAbsolute(io, absolute_path, .{ .iterate = true });
     defer directory.close(io);
     const root_stat = try directory.statFile(io, ".", .{});
     var entries: std.ArrayList(Entry) = .empty;
-    defer {
+    errdefer {
         for (entries.items) |entry| entry.deinit(allocator);
         entries.deinit(allocator);
     }
@@ -220,13 +229,26 @@ fn captureRepositoryOnce(allocator: std.mem.Allocator, io: std.Io, absolute_path
         };
     }
     std.mem.sort(Entry, entries.items, {}, lessThanEntry);
-    var output: std.ArrayList(u8) = .empty;
+    return .{
+        .root_mode = @intCast(root_stat.permissions.toMode() & 0o7777),
+        .entries = try entries.toOwnedSlice(allocator),
+    };
+}
+
+fn encodeArchive(allocator: std.mem.Allocator, archive: Archive) ![]u8 {
+    var size: usize = 20;
+    for (archive.entries) |entry| {
+        size = std.math.add(usize, size, 17) catch return error.ArchiveLimitExceeded;
+        size = std.math.add(usize, size, entry.path.len) catch return error.ArchiveLimitExceeded;
+        size = std.math.add(usize, size, entry.data.len) catch return error.ArchiveLimitExceeded;
+    }
+    var output = try std.ArrayList(u8).initCapacity(allocator, size);
     errdefer output.deinit(allocator);
     try output.appendSlice(allocator, "APCTSDT1");
-    try appendInt(&output, allocator, u32, @intCast(root_stat.permissions.toMode() & 0o7777));
-    try appendInt(&output, allocator, u64, entries.items.len);
-    for (entries.items) |entry| {
-        try output.append(allocator, @intFromEnum(entry.kind));
+    try appendInt(&output, allocator, u32, archive.root_mode);
+    try appendInt(&output, allocator, u64, archive.entries.len);
+    for (archive.entries) |entry| {
+        try output.append(allocator, @backingInt(entry.kind));
         try appendInt(&output, allocator, u32, @intCast(entry.path.len));
         try appendInt(&output, allocator, u32, entry.mode);
         try appendInt(&output, allocator, u64, entry.data.len);
@@ -297,6 +319,14 @@ fn containsEntry(entries: []const Entry, path: []const u8) bool {
 }
 
 pub fn decodeArchive(allocator: std.mem.Allocator, bytes: []const u8) !Archive {
+    return decodeArchiveFields(allocator, bytes, true);
+}
+
+pub fn decodeBorrowedArchive(allocator: std.mem.Allocator, bytes: []u8) !Archive {
+    return decodeArchiveFields(allocator, bytes, false);
+}
+
+fn decodeArchiveFields(allocator: std.mem.Allocator, bytes: []const u8, comptime copy: bool) !Archive {
     var cursor: usize = 0;
     if (bytes.len < 20 or !std.mem.eql(u8, bytes[0..8], "APCTSDT1")) return error.InvalidArchive;
     cursor = 8;
@@ -305,7 +335,7 @@ pub fn decodeArchive(allocator: std.mem.Allocator, bytes: []const u8) !Archive {
     if (count > 1_000_000) return error.ArchiveLimitExceeded;
     var entries: std.ArrayList(Entry) = .empty;
     errdefer {
-        for (entries.items) |entry| entry.deinit(allocator);
+        if (copy) for (entries.items) |entry| entry.deinit(allocator);
         entries.deinit(allocator);
     }
     for (0..@intCast(count)) |_| {
@@ -320,10 +350,12 @@ pub fn decodeArchive(allocator: std.mem.Allocator, bytes: []const u8) !Archive {
         const path_len = try readInt(bytes, &cursor, u32);
         const mode = try readInt(bytes, &cursor, u32);
         const data_len = try readInt(bytes, &cursor, u64);
-        const path = try takeDupe(allocator, bytes, &cursor, path_len);
-        errdefer allocator.free(path);
-        const data = try takeDupe(allocator, bytes, &cursor, data_len);
-        errdefer allocator.free(data);
+        const raw_path = try takeBytes(bytes, &cursor, path_len);
+        const path = if (copy) try allocator.dupe(u8, raw_path) else @constCast(raw_path);
+        errdefer if (copy) allocator.free(path);
+        const raw_data = try takeBytes(bytes, &cursor, data_len);
+        const data = if (copy) try allocator.dupe(u8, raw_data) else @constCast(raw_data);
+        errdefer if (copy) allocator.free(data);
         if (!validRelativePath(path)) return error.InvalidArchivePath;
         if (entries.items.len > 0 and std.mem.order(u8, entries.items[entries.items.len - 1].path, path) != .lt) return error.NonCanonicalArchive;
         try entries.append(allocator, .{ .kind = kind, .path = path, .mode = mode, .data = data });
@@ -335,11 +367,11 @@ pub fn decodeArchive(allocator: std.mem.Allocator, bytes: []const u8) !Archive {
             if (other.path.len > entry.path.len and std.mem.startsWith(u8, other.path, entry.path) and other.path[entry.path.len] == std.fs.path.sep) return error.ArchivePathTraversesSymlink;
         }
     }
-    return .{ .root_mode = root_mode, .entries = try entries.toOwnedSlice(allocator) };
+    return .{ .root_mode = root_mode, .entries = try entries.toOwnedSlice(allocator), .owns_content = copy };
 }
 
 pub fn restoreRepository(allocator: std.mem.Allocator, io: std.Io, absolute_path: []const u8, bytes: []const u8) !void {
-    var archive = try decodeArchive(allocator, bytes);
+    var archive = try decodeArchiveFields(allocator, bytes, false);
     defer archive.deinit(allocator);
     std.Io.Dir.cwd().createDirPath(io, absolute_path) catch |err| switch (err) {
         error.PathAlreadyExists => {},
@@ -394,10 +426,10 @@ fn readInt(bytes: []const u8, cursor: *usize, comptime T: type) !T {
     return result;
 }
 
-fn takeDupe(allocator: std.mem.Allocator, bytes: []const u8, cursor: *usize, length: anytype) ![]u8 {
+fn takeBytes(bytes: []const u8, cursor: *usize, length: anytype) ![]const u8 {
     const len = std.math.cast(usize, length) orelse return error.ArchiveLimitExceeded;
     if (cursor.* > bytes.len or bytes.len - cursor.* < len) return error.InvalidArchive;
-    const result = try allocator.dupe(u8, bytes[cursor.* .. cursor.* + len]);
+    const result = bytes[cursor.* .. cursor.* + len];
     cursor.* += len;
     return result;
 }
@@ -515,7 +547,7 @@ test "archive decoder rejects traversal and trailing data" {
     try bytes.appendSlice(allocator, "APCTSDT1");
     try appendInt(&bytes, allocator, u32, 0o755);
     try appendInt(&bytes, allocator, u64, 1);
-    try bytes.append(allocator, @intFromEnum(EntryKind.file));
+    try bytes.append(allocator, @backingInt(EntryKind.file));
     try appendInt(&bytes, allocator, u32, 3);
     try appendInt(&bytes, allocator, u32, 0o644);
     try appendInt(&bytes, allocator, u64, 1);

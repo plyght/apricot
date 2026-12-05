@@ -282,10 +282,10 @@ pub fn validateProjectionRelation(relation: ProjectionRelation) !void {
 pub const AdversarialAdapter = struct {
     restored: bool = false,
 
-    const root_bytes = [_]u8{0xa1} ** 32;
-    const patch_bytes = [_]u8{0xb2} ** 32;
-    const conflict_bytes = [_]u8{0xc3} ** 32;
-    const opaque_bytes = [_]u8{0xd4} ** 32;
+    const root_bytes: [32]u8 = @splat(0xa1);
+    const patch_bytes: [32]u8 = @splat(0xb2);
+    const conflict_bytes: [32]u8 = @splat(0xc3);
+    const opaque_bytes: [32]u8 = @splat(0xd4);
     const root_id = NativeId{ .scheme = "fixture-v1", .bytes = &root_bytes };
     const patch_id = NativeId{ .scheme = "fixture-v1", .bytes = &patch_bytes };
     const conflict_id = NativeId{ .scheme = "fixture-v1", .bytes = &conflict_bytes };

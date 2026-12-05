@@ -64,7 +64,7 @@ apricot-adapter-conformance --vcs pijul path/to/repository empty-restore-path
 
 ## Build
 
-Apricot requires Zig 0.16 development tooling.
+Apricot requires Zig 0.17.1 or later.
 
 ```sh
 zig build

@@ -577,13 +577,13 @@ fn testCapabilities(atomic: bool) ProtocolCapabilities {
 fn testId(byte: u8) ObjectId {
     return .{
         .algorithm = .blake3_256,
-        .digest = [_]u8{byte} ** 64,
+        .digest = @splat(byte),
         .digest_len = 32,
     };
 }
 
 fn testTransaction(byte: u8) TransactionId {
-    return [_]u8{byte} ** 16;
+    return @splat(byte);
 }
 
 test "capability discovery is provider neutral" {

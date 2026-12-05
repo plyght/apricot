@@ -96,7 +96,7 @@ pub const Client = struct {
             self.attempts_taken = attempt;
             const last_attempt = attempt >= self.retry.attempts;
             if (native_http.execute(self.allocator, self.io, request_value)) |ok| {
-                if (last_attempt or !transport.statusIsTransient(@intFromEnum(ok.status))) break ok;
+                if (last_attempt or !transport.statusIsTransient(@backingInt(ok.status))) break ok;
                 ok.deinit(self.allocator);
             } else |err| {
                 if (last_attempt or !isTransient(err)) return err;
@@ -109,7 +109,7 @@ pub const Client = struct {
         }
         self.last_response = response;
         return .{
-            .status = @intFromEnum(response.status),
+            .status = @backingInt(response.status),
             .content_type = response.content_type,
             .body = response.body,
         };

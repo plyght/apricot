@@ -21,7 +21,7 @@ pub const Captured = struct {
 pub fn capture(allocator: std.mem.Allocator, io: std.Io, repository_path: []const u8, repository_id: []const u8) !Captured {
     const archive_bytes = try sdt.captureRepository(allocator, io, repository_path);
     errdefer allocator.free(archive_bytes);
-    var archive = try sdt.decodeArchive(allocator, archive_bytes);
+    var archive = try sdt.decodeBorrowedArchive(allocator, archive_bytes);
     errdefer archive.deinit(allocator);
 
     var digest: [32]u8 = undefined;
@@ -106,6 +106,10 @@ test "sdt codec keeps native metadata only in exact carrier" {
     defer captured.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), captured.projection.len);
     try std.testing.expectEqualStrings("source", captured.projection[0].path);
+    const payload_address = @intFromPtr(captured.projection[0].data.ptr);
+    const archive_address = @intFromPtr(captured.archive_bytes.ptr);
+    try std.testing.expect(payload_address >= archive_address);
+    try std.testing.expect(payload_address + captured.projection[0].data.len <= archive_address + captured.archive_bytes.len);
     var destination = std.testing.tmpDir(.{ .iterate = true });
     defer destination.cleanup();
     const destination_path = try destination.dir.realPathFileAlloc(io, ".", allocator);

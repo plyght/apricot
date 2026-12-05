@@ -2,7 +2,7 @@
     .name = .apricot,
     .version = "0.1.0-dev",
     .fingerprint = 0x812f29fc542a8392,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "build.zig",

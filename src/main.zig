@@ -102,7 +102,7 @@ fn probe(init: std.process.Init, writer: *std.Io.Writer, url: []const u8) !void 
     defer native_client.deinit();
     const remote = smart(init, &native_client, url);
     const upload = remote.discover(.upload_pack) catch |err| {
-        if (native_client.last_response) |response| try writer.print("upload-pack HTTP {d}: {s}\n", .{ @intFromEnum(response.status), response.body });
+        if (native_client.last_response) |response| try writer.print("upload-pack HTTP {d}: {s}\n", .{ @backingInt(response.status), response.body });
         return err;
     };
     defer upload.deinit();
@@ -122,7 +122,7 @@ fn probe(init: std.process.Init, writer: *std.Io.Writer, url: []const u8) !void 
                 });
                 return;
             },
-            else => try writer.print("receive-pack HTTP {d}: {s}\n", .{ @intFromEnum(response.status), response.body }),
+            else => try writer.print("receive-pack HTTP {d}: {s}\n", .{ @backingInt(response.status), response.body }),
         };
         return err;
     };

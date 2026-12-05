@@ -60,7 +60,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run Apricot");
     run_step.dependOn(&run_cmd.step);
 
@@ -72,7 +72,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&run_adapter_conformance_tests.step);
 
-    const fmt_paths = &[_][]const u8{ "build.zig", "src" };
+    const fmt_paths = b.pathList(&.{ "build.zig", "src" });
     const fmt = b.addFmt(.{ .paths = fmt_paths });
     const fmt_step = b.step("fmt", "Format source files");
     fmt_step.dependOn(&fmt.step);

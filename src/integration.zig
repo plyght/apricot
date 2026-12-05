@@ -37,7 +37,7 @@ test "carrier survives provider-neutral edge round trip" {
     defer forge.deinit();
     const provider_edge = forge.edge();
 
-    var digest = [_]u8{0} ** 64;
+    var digest: [64]u8 = @splat(0);
     @memcpy(digest[0..32], &encoded.root.bytes);
     const object_id = edge.ObjectId{
         .algorithm = .sha2_256,

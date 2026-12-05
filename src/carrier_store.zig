@@ -484,8 +484,8 @@ test "arbitrary binary carrier round trips through descriptor and streaming asse
 
 test "reorder omission and tampering are rejected" {
     const allocator = std.testing.allocator;
-    const carrier = ([_]u8{0x41} ** (256 * 1024 + 7))[0..];
-    var plan = try split(allocator, carrier, test_chunking, .{});
+    const carrier: [256 * 1024 + 7]u8 = @splat(0x41);
+    var plan = try split(allocator, &carrier, test_chunking, .{});
     defer plan.deinit(allocator);
     var output = ArraySink{ .allocator = allocator };
     defer output.bytes.deinit(allocator);
@@ -509,8 +509,8 @@ test "reorder omission and tampering are rejected" {
 
 test "descriptor tampering and abusive bounds are rejected" {
     const allocator = std.testing.allocator;
-    const carrier = ([_]u8{0x5a} ** (64 * 1024))[0..];
-    var plan = try split(allocator, carrier, test_chunking, .{});
+    const carrier: [64 * 1024]u8 = @splat(0x5a);
+    var plan = try split(allocator, &carrier, test_chunking, .{});
     defer plan.deinit(allocator);
     var encoded = try plan.encodeDescriptor(allocator, .{});
     defer encoded.deinit(allocator);
@@ -525,8 +525,8 @@ test "descriptor tampering and abusive bounds are rejected" {
     malformed.chunks = records;
     try std.testing.expectError(error.InvalidChunkLayout, validate(malformed, .{}));
 
-    try std.testing.expectError(error.InvalidChunkSize, split(allocator, carrier, .{ .min_size = 1024, .avg_size = 2048, .max_size = 4096 }, .{}));
-    try std.testing.expectError(error.InvalidChunkSize, split(allocator, carrier, .{ .min_size = 256 * 1024, .avg_size = 128 * 1024, .max_size = 512 * 1024 }, .{}));
+    try std.testing.expectError(error.InvalidChunkSize, split(allocator, &carrier, .{ .min_size = 1024, .avg_size = 2048, .max_size = 4096 }, .{}));
+    try std.testing.expectError(error.InvalidChunkSize, split(allocator, &carrier, .{ .min_size = 256 * 1024, .avg_size = 128 * 1024, .max_size = 512 * 1024 }, .{}));
 }
 
 test "logical carrier larger than sixty four mebibytes validates without large allocation" {
@@ -536,7 +536,7 @@ test "logical carrier larger than sixty four mebibytes validates without large a
     const total_length: u64 = count * chunk_size;
     const records = try allocator.alloc(ChunkRecord, count);
     defer allocator.free(records);
-    var repeated = [_]u8{0x7c} ** 4096;
+    const repeated: [4096]u8 = @splat(0x7c);
     const nominal_id = contentId("carrier-store-chunk-v1", &repeated);
     for (records, 0..) |*record, index| {
         record.* = .{ .offset = index * chunk_size, .length = chunk_size, .id = nominal_id };
@@ -544,7 +544,7 @@ test "logical carrier larger than sixty four mebibytes validates without large a
     const descriptor = Descriptor{
         .chunking = .{},
         .total_length = total_length,
-        .root = .{ .bytes = [_]u8{0} ** 32 },
+        .root = .{ .bytes = @splat(0) },
         .chunks = records,
     };
     try validate(descriptor, .{});
@@ -559,7 +559,7 @@ test "logical carrier larger than sixty four mebibytes validates without large a
         .version = fixed_layout_version,
         .chunking = Chunking.fixed(chunk_size),
         .total_length = total_length,
-        .root = .{ .bytes = [_]u8{0} ** 32 },
+        .root = .{ .bytes = @splat(0) },
         .chunks = records,
     };
     try validate(fixed, .{});

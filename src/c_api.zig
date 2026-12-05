@@ -236,7 +236,7 @@ const CollaborationImpl = struct {
 const allocator = std.heap.page_allocator;
 
 fn statusCode(status: Status) u32 {
-    return @intFromEnum(status);
+    return @backingInt(status);
 }
 
 fn statusFromCode(status: u32) Status {
@@ -500,8 +500,8 @@ pub export fn apricot_operation_fail(operation: ?*Operation, status: u32, messag
 }
 
 pub export fn apricot_operation_state(operation: ?*const Operation) callconv(.c) u32 {
-    const value = operation orelse return @intFromEnum(OperationState.failed);
-    return @intFromEnum(constOperationImpl(value).state);
+    const value = operation orelse return @backingInt(OperationState.failed);
+    return @backingInt(constOperationImpl(value).state);
 }
 
 pub export fn apricot_operation_status(operation: ?*const Operation) callconv(.c) u32 {
@@ -580,7 +580,7 @@ pub export fn apricot_verify_carrier(context: ?*Context, expected_root: Bytes, e
     const carrier_bytes = encoded.slice() orelse return statusCode(.invalid_argument);
     if (root_bytes.len != 32) return statusCode(.invalid_argument);
     var handle: ?*Operation = null;
-    const created = makeOperation(owner, @intFromEnum(OperationKind.verify), encoded, &handle);
+    const created = makeOperation(owner, @backingInt(OperationKind.verify), encoded, &handle);
     if (created != .ok) return statusCode(created);
     result.* = handle;
     const operation = handle.?;
@@ -704,8 +704,8 @@ pub export fn apricot_collaboration_execute(handle: ?*Collaboration) callconv(.c
 }
 
 pub export fn apricot_collaboration_state(handle: ?*const Collaboration) callconv(.c) u32 {
-    const value = handle orelse return @intFromEnum(OperationState.failed);
-    return @intFromEnum(constCollaborationImpl(value).state);
+    const value = handle orelse return @backingInt(OperationState.failed);
+    return @backingInt(constCollaborationImpl(value).state);
 }
 
 pub export fn apricot_collaboration_status(handle: ?*const Collaboration) callconv(.c) u32 {
@@ -743,13 +743,13 @@ test "operation lifecycle owns request and result" {
     defer apricot_context_free(context);
     var request = [_]u8{ 1, 2, 3 };
     var operation: ?*Operation = null;
-    try std.testing.expectEqual(statusCode(.ok), apricot_operation_create(context, @intFromEnum(OperationKind.publish), borrowed(&request), &operation));
+    try std.testing.expectEqual(statusCode(.ok), apricot_operation_create(context, @backingInt(OperationKind.publish), borrowed(&request), &operation));
     defer apricot_operation_free(operation);
     request[0] = 9;
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, apricot_operation_request(operation).slice().?);
     try std.testing.expectEqual(statusCode(.ok), apricot_operation_start(operation));
     try std.testing.expectEqual(statusCode(.ok), apricot_operation_complete(operation, borrowed("done")));
-    try std.testing.expectEqual(@intFromEnum(OperationState.completed), apricot_operation_state(operation));
+    try std.testing.expectEqual(@backingInt(OperationState.completed), apricot_operation_state(operation));
     try std.testing.expectEqualSlices(u8, "done", apricot_operation_result(operation).slice().?);
 }
 
@@ -780,7 +780,7 @@ test "carrier verification returns an owned operation" {
     var operation: ?*Operation = null;
     try std.testing.expectEqual(statusCode(.ok), apricot_verify_carrier(context, borrowed(&encoded.root.bytes), borrowed(encoded.bytes), &operation));
     defer apricot_operation_free(operation);
-    try std.testing.expectEqual(@intFromEnum(OperationState.completed), apricot_operation_state(operation));
+    try std.testing.expectEqual(@backingInt(OperationState.completed), apricot_operation_state(operation));
     try std.testing.expectEqualSlices(u8, &encoded.root.bytes, apricot_operation_result(operation).slice().?);
 }
 
@@ -792,7 +792,7 @@ test "callbacks and owned bytes cross the ABI boundary" {
         fn progress(user_data: ?*anyopaque, kind: u32, phase: Bytes, completed: u64, total: u64) callconv(.c) void {
             const state: *@This() = @ptrCast(@alignCast(user_data.?));
             state.progress_calls += 1;
-            std.debug.assert(kind == @intFromEnum(OperationKind.fetch));
+            std.debug.assert(kind == @backingInt(OperationKind.fetch));
             std.debug.assert(phase.slice() != null);
             std.debug.assert(total == 0 or completed <= total);
         }
@@ -824,7 +824,7 @@ test "callbacks and owned bytes cross the ABI boundary" {
     try std.testing.expectEqual(statusCode(.ok), apricot_context_create(&options, &context));
     defer apricot_context_free(context);
     var operation: ?*Operation = null;
-    try std.testing.expectEqual(statusCode(.ok), apricot_operation_create(context, @intFromEnum(OperationKind.fetch), emptyBytes(), &operation));
+    try std.testing.expectEqual(statusCode(.ok), apricot_operation_create(context, @backingInt(OperationKind.fetch), emptyBytes(), &operation));
     defer apricot_operation_free(operation);
     try std.testing.expectEqual(statusCode(.ok), apricot_operation_start(operation));
     var credentials = std.mem.zeroes(OwnedBytes);

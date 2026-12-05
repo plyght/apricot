@@ -182,7 +182,7 @@ fn appendInt(list: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime T:
 }
 
 fn appendGoldenEntry(list: *std.ArrayList(u8), allocator: std.mem.Allocator, kind: EntryKind, path: []const u8, mode: u32, data: []const u8) !void {
-    try list.append(allocator, @intFromEnum(kind));
+    try list.append(allocator, @backingInt(kind));
     try appendInt(list, allocator, u32, @intCast(path.len));
     try appendInt(list, allocator, u32, mode);
     try appendInt(list, allocator, u64, data.len);
@@ -313,7 +313,7 @@ test "Pijul archive rejects traversal and symlink descendants" {
     try bytes.appendSlice(allocator, "APCTPIJ1");
     try appendInt(&bytes, allocator, u32, 0o755);
     try appendInt(&bytes, allocator, u64, 1);
-    try bytes.append(allocator, @intFromEnum(EntryKind.file));
+    try bytes.append(allocator, @backingInt(EntryKind.file));
     try appendInt(&bytes, allocator, u32, 4);
     try appendInt(&bytes, allocator, u32, 0o644);
     try appendInt(&bytes, allocator, u64, 1);
@@ -331,7 +331,7 @@ test "Pijul archive rejects traversal and symlink descendants" {
         .{ .file, "link/child", "x" },
     };
     for (fixture) |value| {
-        try bytes.append(allocator, @intFromEnum(value[0]));
+        try bytes.append(allocator, @backingInt(value[0]));
         try appendInt(&bytes, allocator, u32, @intCast(value[1].len));
         try appendInt(&bytes, allocator, u32, 0o755);
         try appendInt(&bytes, allocator, u64, value[2].len);

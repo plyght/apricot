@@ -180,7 +180,7 @@ pub const Driver = struct {
 
     pub fn discover(self: Driver, response: Response) !Capabilities {
         if (response.status < 200 or response.status >= 300) return error.RemoteFailure;
-        var features = FeatureSet.initEmpty();
+        var features: FeatureSet = .empty;
         switch (self.family) {
             .github, .gitlab, .forgejo => {
                 try requireJsonObject(response.body);

@@ -296,7 +296,7 @@ pub fn encodePack(allocator: std.mem.Allocator, objects: []const Object, limits:
     try appendU32(&output, allocator, @intCast(objects.len));
     for (objects) |object| {
         if (object.data.len > limits.max_object) return error.LimitExceeded;
-        try appendPackEntryHeader(&output, allocator, @intFromEnum(object.kind), object.data.len);
+        try appendPackEntryHeader(&output, allocator, @backingInt(object.kind), object.data.len);
         try appendStoredZlib(&output, allocator, object.data);
         if (output.items.len > limits.max_pack - 20) return error.LimitExceeded;
     }

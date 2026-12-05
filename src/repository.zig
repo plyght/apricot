@@ -279,7 +279,7 @@ fn selectHash(capabilities: edge.ProtocolCapabilities) ?edge.HashAlgorithm {
 }
 
 fn objectId(algorithm: edge.HashAlgorithm, bytes: []const u8) edge.ObjectId {
-    var digest = [_]u8{0} ** 64;
+    var digest: [64]u8 = @splat(0);
     const digest_len: u8 = switch (algorithm) {
         .sha2_256 => blk: {
             std.crypto.hash.sha2.Sha256.hash(bytes, digest[0..32], .{});
@@ -325,7 +325,7 @@ fn testCarrier(allocator: std.mem.Allocator, prior: ?carrier.ContentId) !carrier
 
 fn testPublication(encoded: carrier.EncodedManifest, projection: []const u8, byte: u8) Publication {
     return .{
-        .transaction = [_]u8{byte} ** 16,
+        .transaction = @splat(byte),
         .carrier_bytes = encoded.bytes,
         .carrier_root = encoded.root,
         .projection_bytes = projection,
@@ -342,7 +342,7 @@ test "publication commits exact carrier after disposable projection" {
     defer memory.deinit();
     const repository = Repository{ .forge = memory.edge() };
     const result = try repository.publish(testPublication(encoded, "projected tree", 1));
-    try std.testing.expectEqual(edge.PublicationPhase.commit, memory.transactionPhase([_]u8{1} ** 16).?);
+    try std.testing.expectEqual(edge.PublicationPhase.commit, memory.transactionPhase(@splat(1)).?);
     try std.testing.expect(edge.ObjectId.eql(result.revision.carrier_object, memory.readRef(native_root_ref).?));
     try std.testing.expect(edge.ObjectId.eql(result.revision.projection_object, memory.readRef(projection_root_ref).?));
     const fetched = try repository.fetchExact(encoded.root);

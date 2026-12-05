@@ -590,7 +590,7 @@ pub fn encodeArchive(allocator: std.mem.Allocator, root_mode: u32, entries: []co
         if (total_data > limits.max_total_bytes) return error.ArchiveLimitExceeded;
         total_paths = std.math.add(u64, total_paths, entry.path.len) catch return error.ArchiveLimitExceeded;
         if (total_paths > limits.max_total_path_bytes) return error.ArchiveLimitExceeded;
-        try output.append(allocator, @intFromEnum(entry.kind));
+        try output.append(allocator, @backingInt(entry.kind));
         try appendInt(&output, allocator, u32, @intCast(entry.path.len));
         try appendInt(&output, allocator, u32, entry.mode);
         try appendInt(&output, allocator, u64, entry.data.len);
@@ -1009,7 +1009,7 @@ test "filesystem archive rejects traversal exclusions and symlink descendants" {
     try bytes.appendSlice(allocator, "APCTFS01");
     try appendInt(&bytes, allocator, u32, 0o755);
     try appendInt(&bytes, allocator, u64, 1);
-    try bytes.append(allocator, @intFromEnum(EntryKind.file));
+    try bytes.append(allocator, @backingInt(EntryKind.file));
     try appendInt(&bytes, allocator, u32, 4);
     try appendInt(&bytes, allocator, u32, 0o644);
     try appendInt(&bytes, allocator, u64, 1);

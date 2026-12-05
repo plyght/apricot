@@ -630,7 +630,7 @@ test "commit payload uses the supplied signature for author and committer" {
     const allocator = std.testing.allocator;
     const tree = try git.Oid.fromHex("1111111111111111111111111111111111111111");
     const parent = try git.Oid.fromHex("2222222222222222222222222222222222222222");
-    const root = carrier.ContentId{ .bytes = [_]u8{0x33} ** 32 };
+    const root = carrier.ContentId{ .bytes = @splat(0x33) };
     const payload = try commitPayload(allocator, tree, parent, root, .{ .name = "Native User", .email = "native@example.com" }, 123, "Projection");
     defer allocator.free(payload);
     try std.testing.expect(std.mem.indexOf(u8, payload, "author Native User <native@example.com> 123 +0000\n") != null);
