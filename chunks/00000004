@@ -2623,4 +2623,4 @@ test "sdt codec keeps native metadata only in exact carrier" {
     defer allocator.free(head);
     try std.testing.expectEqualStrings("ref: refs/heads/main\n", head);
 }
-      repository/exact   @dccc1f10a8e2172008eead7a4ac24f9d7d9acddd5f9f0f68bf88f6d0dc458314    
+      repository/exact   @f90abac8867f6c0a8e76f3d0946cc0edfe8c24556ef665409dde50050986db10    
