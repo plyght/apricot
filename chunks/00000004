@@ -505,7 +505,7 @@ test "carrier survives provider-neutral edge round trip" {
     try std.testing.expectEqualStrings(objects[0].bytes, decoded.manifest.objects[0].bytes);
     try std.testing.expect(edge.ObjectId.eql(object_id, provider_edge.readRef(updates[0].ref).?));
 }
-   ¤        src/lib.zigconst std = @import("std");
+   ¤        src/lib.zigconst std = @import("std");
 
 pub const adapter = @import("adapter.zig");
 pub const adapter_conformance = @import("adapter_conformance.zig");
@@ -530,7 +530,7 @@ pub const pijul_workflow = @import("pijul_workflow.zig");
 pub const repository = @import("repository.zig");
 pub const sdt_adapter = @import("sdt_adapter.zig");
 pub const sdt_codec = @import("sdt_codec.zig");
-pub const version = "0.1.0-dev";
+pub const version = "0.1.0";
 
 test {
     std.testing.refAllDecls(@This());
@@ -2623,4 +2623,4 @@ test "sdt codec keeps native metadata only in exact carrier" {
     defer allocator.free(head);
     try std.testing.expectEqualStrings("ref: refs/heads/main\n", head);
 }
-      repository/exact   @f90abac8867f6c0a8e76f3d0946cc0edfe8c24556ef665409dde50050986db10    
+      repository/exact   @6654fdf8c2e8eff683312f589179d7de80afe393875e1c4178bc9d52aa35cb43    
